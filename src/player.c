@@ -181,6 +181,7 @@ static int g_smokeExitCode = 0;
 static int g_smokePhase = 0;
 static BOOL g_infoVisible = FALSE;
 static WCHAR g_infoText[MAX_PATH + 320];
+static double g_videoAspect = 0.0;
 static LONG_PTR g_windowStyle;
 static LONG_PTR g_windowExStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
@@ -191,6 +192,7 @@ static HRESULT UpdateDCompVideoSurface(void);
 static HRESULT DetachDCompVideoSurface(void);
 static void ScheduleDCompRefresh(void);
 static void ToggleFullscreen(void);
+static void FitWindowToVideoAspect(int videoWidth, int panelWidth);
 
 static void ConfigureWindowChrome(HWND hwnd) {
     BOOL darkMode = TRUE;
@@ -420,6 +422,71 @@ static void SetPreviewMode(UINT seconds) {
     }
 }
 
+static int PlaylistPanelWidth(int clientWidth) {
+    return min(300, max(0, clientWidth - 200));
+}
+
+static void FitWindowToVideoAspect(int videoWidth, int panelWidth) {
+    RECT windowRect, clientRect;
+    MONITORINFO mi;
+    int currentClientHeight, nonClientWidth, nonClientHeight;
+    int targetClientWidth, targetClientHeight, targetWindowWidth, targetWindowHeight;
+    int maxWindowWidth, maxWindowHeight, x, y;
+    BOOL wasTransition;
+    if (!g_main || g_fullscreen || !GetWindowRect(g_main, &windowRect) || !GetClientRect(g_main, &clientRect)) return;
+    currentClientHeight = clientRect.bottom - clientRect.top;
+    nonClientWidth = windowRect.right - windowRect.left - (clientRect.right - clientRect.left);
+    nonClientHeight = windowRect.bottom - windowRect.top - currentClientHeight;
+    videoWidth = max(320, videoWidth);
+    targetClientHeight = g_videoAspect > 0.0 ? (int)(videoWidth / g_videoAspect + 0.5) : currentClientHeight;
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi)) {
+        maxWindowWidth = mi.rcWork.right - mi.rcWork.left;
+        maxWindowHeight = mi.rcWork.bottom - mi.rcWork.top;
+        maxWindowWidth = max(320, maxWindowWidth);
+        maxWindowHeight = max(240, maxWindowHeight);
+    } else {
+        maxWindowWidth = windowRect.right - windowRect.left;
+        maxWindowHeight = windowRect.bottom - windowRect.top;
+        SetRect(&mi.rcWork, 0, 0, windowRect.right, windowRect.bottom);
+    }
+    targetClientWidth = videoWidth + panelWidth;
+    targetWindowWidth = targetClientWidth + nonClientWidth;
+    targetWindowHeight = targetClientHeight + nonClientHeight;
+    if (targetWindowWidth > maxWindowWidth) {
+        videoWidth = max(320, maxWindowWidth - nonClientWidth - panelWidth);
+        targetClientWidth = videoWidth + panelWidth;
+        if (g_videoAspect > 0.0) targetClientHeight = (int)(videoWidth / g_videoAspect + 0.5);
+        targetWindowWidth = targetClientWidth + nonClientWidth;
+        targetWindowHeight = targetClientHeight + nonClientHeight;
+    }
+    if (targetWindowHeight > maxWindowHeight) {
+        targetClientHeight = max(180, maxWindowHeight - nonClientHeight);
+        if (g_videoAspect > 0.0) videoWidth = max(320, (int)(targetClientHeight * g_videoAspect + 0.5));
+        targetClientWidth = videoWidth + panelWidth;
+        targetWindowWidth = targetClientWidth + nonClientWidth;
+        targetWindowHeight = targetClientHeight + nonClientHeight;
+    }
+    if (targetWindowWidth > maxWindowWidth) {
+        targetClientWidth = max(320 + panelWidth, maxWindowWidth - nonClientWidth);
+        videoWidth = targetClientWidth - panelWidth;
+        if (g_videoAspect > 0.0) targetClientHeight = max(180, (int)(videoWidth / g_videoAspect + 0.5));
+        targetWindowWidth = targetClientWidth + nonClientWidth;
+        targetWindowHeight = targetClientHeight + nonClientHeight;
+    }
+    x = windowRect.left;
+    y = windowRect.top;
+    if (x + targetWindowWidth > mi.rcWork.right) x = mi.rcWork.right - targetWindowWidth;
+    if (y + targetWindowHeight > mi.rcWork.bottom) y = mi.rcWork.bottom - targetWindowHeight;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    wasTransition = g_fullscreenTransition;
+    g_fullscreenTransition = TRUE;
+    SetWindowPos(g_main, NULL, x, y, targetWindowWidth, targetWindowHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    g_fullscreenTransition = wasTransition;
+}
+
 static void LayoutChildren(void) {
     RECT rc;
     int width, height;
@@ -433,7 +500,7 @@ static void LayoutChildren(void) {
         if (g_status) ShowWindow(g_status, SW_HIDE);
         MoveWindow(g_video, 0, 0, width, height, TRUE);
     } else {
-        const int panelWidth = min(300, max(0, width - 200));
+        const int panelWidth = PlaylistPanelWidth(width);
         const int listTop = 8;
         const int statusHeight = 44;
         const int statusY = height - statusHeight - 8;
@@ -478,9 +545,21 @@ static void TogglePlaylist(void) {
         g_playlistVisible = TRUE;
         ToggleFullscreen();
     } else {
+        RECT rc;
+        int clientWidth = 0;
+        int oldPanelWidth = 0;
+        int videoWidth;
+        int newPanelWidth;
         BOOL wasTransition = g_fullscreenTransition;
+        if (GetClientRect(g_main, &rc)) {
+            clientWidth = rc.right - rc.left;
+            oldPanelWidth = g_playlistVisible ? PlaylistPanelWidth(clientWidth) : 0;
+        }
+        videoWidth = max(0, clientWidth - oldPanelWidth);
         g_playlistVisible = !g_playlistVisible;
+        newPanelWidth = g_playlistVisible ? PlaylistPanelWidth(clientWidth + 300) : 0;
         g_fullscreenTransition = TRUE;
+        FitWindowToVideoAspect(videoWidth, newPanelWidth);
         LayoutChildren();
         g_fullscreenTransition = wasTransition;
         ScheduleDCompRefresh();
@@ -521,6 +600,14 @@ static void ToggleFullscreen(void) {
         }
     }
     g_fullscreenTransition = FALSE;
+    if (!g_fullscreen) {
+        RECT rc;
+        if (GetClientRect(g_main, &rc)) {
+            int width = rc.right - rc.left;
+            int panelWidth = g_playlistVisible ? PlaylistPanelWidth(width) : 0;
+            FitWindowToVideoAspect(max(0, width - panelWidth), panelWidth);
+        }
+    }
     LayoutChildren();
     ScheduleDCompRefresh();
 }
@@ -646,7 +733,6 @@ static HRESULT UpdateDCompVideoSurface(void) {
     IUnknown *surface = NULL;
     HANDLE swapchain = NULL;
     RECT dest;
-    MFVideoNormalizedRect source = { 0.0f, 0.0f, 1.0f, 1.0f };
     HRESULT hr;
     if (!g_dcompReady || !g_engine) return E_UNEXPECTED;
     hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
@@ -658,24 +744,13 @@ static HRESULT UpdateDCompVideoSurface(void) {
         GetClientRect(g_video, &dest);
         if (dest.right <= 0) dest.right = 640;
         if (dest.bottom <= 0) dest.bottom = 480;
-        if (!g_fullscreen) {
+        {
             DWORD aspectWidth = 0, aspectHeight = 0;
             if (SUCCEEDED(IMFMediaEngineEx_GetVideoAspectRatio(engineEx, &aspectWidth, &aspectHeight)) &&
-                    aspectWidth > 0 && aspectHeight > 0) {
-                double sourceAspect = (double)aspectWidth / (double)aspectHeight;
-                double destinationAspect = (double)(dest.right - dest.left) / (double)(dest.bottom - dest.top);
-                if (destinationAspect > 0.0 && sourceAspect > destinationAspect) {
-                    float visibleWidth = (float)(destinationAspect / sourceAspect);
-                    source.left = (1.0f - visibleWidth) * 0.5f;
-                    source.right = 1.0f - source.left;
-                } else if (destinationAspect > 0.0 && sourceAspect < destinationAspect) {
-                    float visibleHeight = (float)(sourceAspect / destinationAspect);
-                    source.top = (1.0f - visibleHeight) * 0.5f;
-                    source.bottom = 1.0f - source.top;
-                }
-            }
+                    aspectWidth > 0 && aspectHeight > 0)
+                g_videoAspect = (double)aspectWidth / (double)aspectHeight;
         }
-        hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, &source, &dest, NULL);
+        hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &dest, NULL);
     }
     if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_GetVideoSwapchainHandle(engineEx, &swapchain);
     if (SUCCEEDED(hr) && swapchain) hr = DCompCreateSurfaceFromHandle(g_dcompDevice, swapchain, &surface);
@@ -781,6 +856,7 @@ static void PlayAt(UINT index) {
             SetStatus(L"旧视频画面尚未释放，将在新画面就绪后替换");
     }
     g_current = index;
+    g_videoAspect = 0.0;
     if (g_list) SendMessageW(g_list, LB_SETCURSEL, index, 0);
     if (FAILED(UrlCreateFromPathW(g_files[index], uri, &uriChars, 0))) {
         SetStatus(L"无法打开此文件路径");
@@ -965,10 +1041,50 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lParam;
-        mmi->ptMinTrackSize.x = 640;
-        mmi->ptMinTrackSize.y = 360;
+        if (!g_fullscreen && g_videoAspect > 0.0) {
+            RECT minimum = { 0, 0, 480 + (g_playlistVisible ? 300 : 0),
+                max(180, (int)(480 / g_videoAspect + 0.5)) };
+            AdjustWindowRectEx(&minimum, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), FALSE,
+                (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+            mmi->ptMinTrackSize.x = minimum.right - minimum.left;
+            mmi->ptMinTrackSize.y = minimum.bottom - minimum.top;
+        } else {
+            mmi->ptMinTrackSize.x = 640;
+            mmi->ptMinTrackSize.y = 360;
+        }
         return 0;
     }
+    case WM_SIZING:
+        if (!g_fullscreen && g_videoAspect > 0.0) {
+            RECT *bounds = (RECT *)lParam;
+            RECT currentWindow, currentClient;
+            if (GetWindowRect(hwnd, &currentWindow) && GetClientRect(hwnd, &currentClient)) {
+                int nonClientWidth = currentWindow.right - currentWindow.left - currentClient.right;
+                int nonClientHeight = currentWindow.bottom - currentWindow.top - currentClient.bottom;
+                int panelWidth = g_playlistVisible ? 300 : 0;
+                int leftEdge = (wParam == WMSZ_LEFT || wParam == WMSZ_TOPLEFT || wParam == WMSZ_BOTTOMLEFT);
+                int topEdge = (wParam == WMSZ_TOP || wParam == WMSZ_TOPLEFT || wParam == WMSZ_TOPRIGHT);
+                int heightDriven = (wParam == WMSZ_TOP || wParam == WMSZ_BOTTOM);
+                int outerWidth = bounds->right - bounds->left;
+                int outerHeight = bounds->bottom - bounds->top;
+                int videoWidth, videoHeight, adjustedWidth, adjustedHeight;
+                if (heightDriven) {
+                    videoHeight = max(180, outerHeight - nonClientHeight);
+                    videoWidth = max(320, (int)(videoHeight * g_videoAspect + 0.5));
+                } else {
+                    videoWidth = max(320, outerWidth - nonClientWidth - panelWidth);
+                    videoHeight = max(180, (int)(videoWidth / g_videoAspect + 0.5));
+                }
+                adjustedWidth = videoWidth + panelWidth + nonClientWidth;
+                adjustedHeight = videoHeight + nonClientHeight;
+                if (leftEdge) bounds->left = bounds->right - adjustedWidth;
+                else bounds->right = bounds->left + adjustedWidth;
+                if (topEdge) bounds->top = bounds->bottom - adjustedHeight;
+                else bounds->bottom = bounds->top + adjustedHeight;
+            }
+            return TRUE;
+        }
+        break;
     case WM_COMMAND:
         if (LOWORD(wParam) == 101 && HIWORD(wParam) == LBN_DBLCLK) {
             LRESULT sel = SendMessageW(g_list, LB_GETCURSEL, 0, 0);
@@ -1038,6 +1154,14 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     WCHAR errorText[96];
                     _snwprintf_s(errorText, _countof(errorText), _TRUNCATE, L"视频合成初始化失败：0x%08lX", (unsigned long)videoHr);
                     SetStatus(errorText);
+                }
+            }
+            if (!g_fullscreen && g_videoAspect > 0.0) {
+                RECT rc;
+                if (GetClientRect(g_main, &rc)) {
+                    int width = rc.right - rc.left;
+                    int panelWidth = g_playlistVisible ? PlaylistPanelWidth(width) : 0;
+                    FitWindowToVideoAspect(max(0, width - panelWidth), panelWidth);
                 }
             }
             if (g_headlessSmokeTest) {
