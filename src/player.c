@@ -176,6 +176,7 @@ static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.7;
 
 static HRESULT DrawInfoOverlay(void);
+static HRESULT UpdateDCompVideoSurface(void);
 
 static HRESULT STDMETHODCALLTYPE Notify_QueryInterface(IMFMediaEngineNotify *self, REFIID iid, void **out);
 static ULONG STDMETHODCALLTYPE Notify_AddRef(IMFMediaEngineNotify *self);
@@ -442,6 +443,11 @@ static void ToggleFullscreen(void) {
         g_fullscreen = FALSE;
     }
     LayoutChildren();
+    /* WM_SIZE can run before g_fullscreen changes; refresh once final layout is applied. */
+    if (g_dcompReady && g_windowlessEnabled) {
+        HRESULT hr = UpdateDCompVideoSurface();
+        if (FAILED(hr)) SetStatus(L"切换显示模式后无法更新视频表面");
+    }
 }
 
 static void RefreshPlaylist(const WCHAR *directory) {

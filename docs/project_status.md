@@ -18,6 +18,7 @@
 - HEVC 硬件解码及功耗尚未验证。
 - 2026-12-10：针对 Tab 信息层间歇显示黑框，将 DirectComposition `BeginDraw` 返回的表面偏移应用到绘制坐标；用户确认反复切换信息层正常。
 - 2026-12-10：Tab 信息层改用预乘 Alpha 的 DirectComposition 表面和 Direct2D/DirectWrite 绘制，背景清为透明，白字增加轻微黑色阴影；用户确认透明叠层视觉正常。MSVC x64 独立构建及 `git diff --check` 通过。最终 SDK 槽位修正尚待用户下次启动复核。为避免覆盖仍在运行的旧 `dist\MP4.exe`，本次候选输出为 `work\MP4_formal.exe`；未启动播放器。
+- 2026-12-10：修复窗口/全屏切换后视频交换链尺寸偶尔停留在切换中间态的问题：最终子窗口布局完成后再次调用 `UpdateDCompVideoSurface`。MSVC x64 无头构建和 `git diff --check` 通过，实机显示待用户确认。
 
 ## 下一步
 
