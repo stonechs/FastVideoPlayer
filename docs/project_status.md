@@ -51,3 +51,4 @@ HEVC 硬件解码、不同设备的功耗、长期连续播放稳定性和多种
 - `dist\FastVideoPlayer.exe` 为 157,696 B，比 MSVC 基线减少 1,536 B（约 0.96%）；无头冒烟测试通过。
 - PE 检查确认 x64 GUI、标准 4 KiB 节/512 B 文件对齐、无最终映像重定位目录；为缩小体积关闭 ASLR/基址重定位。
 - 正式构建、`tools\smoke_test.ps1` 和 `git diff --check` 均通过；不采用会被 Windows 拒绝启动的 16 B PE 文件对齐方案。
+- 本地提交：`07e5f59`（尚未推送）。
