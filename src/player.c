@@ -37,7 +37,8 @@ typedef struct NotifyObject {
     HWND hwnd;
 } NotifyObject;
 
-static HWND g_main, g_video, g_list, g_status;
+static HWND g_main, g_video, g_list, g_status, g_infoPanel;
+static HBRUSH g_infoBrush;
 static IMFMediaEngine *g_engine;
 static IMFMediaEngineNotify *g_notify;
 static IMFDXGIDeviceManager *g_dxgiManager;
@@ -48,6 +49,7 @@ static WCHAR g_playlistDir[MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
+static BOOL g_infoVisible = FALSE;
 static LONG_PTR g_windowStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.7;
@@ -97,6 +99,137 @@ static void SetStatus(const WCHAR *message) {
     if (g_status) SetWindowTextW(g_status, message ? message : L"");
 }
 
+static const WCHAR *CodecName(const GUID *major, const GUID *subtype, WCHAR *unknown, size_t unknownCch) {
+    if (IsEqualGUID(major, &MFMediaType_Video)) {
+        if (IsEqualGUID(subtype, &MFVideoFormat_H264)) return L"H.264/AVC";
+        if (IsEqualGUID(subtype, &MFVideoFormat_HEVC) || IsEqualGUID(subtype, &MFVideoFormat_H265) || IsEqualGUID(subtype, &MFVideoFormat_HEVC_ES)) return L"HEVC/H.265";
+        if (IsEqualGUID(subtype, &MFVideoFormat_AV1)) return L"AV1";
+        if (IsEqualGUID(subtype, &MFVideoFormat_VP90)) return L"VP9";
+        if (IsEqualGUID(subtype, &MFVideoFormat_VP80)) return L"VP8";
+        if (IsEqualGUID(subtype, &MFVideoFormat_MJPG)) return L"Motion JPEG";
+        if (IsEqualGUID(subtype, &MFVideoFormat_WVC1)) return L"VC-1";
+        if (IsEqualGUID(subtype, &MFVideoFormat_WMV3)) return L"WMV 9";
+        if (IsEqualGUID(subtype, &MFVideoFormat_MPEG2)) return L"MPEG-2";
+        if (IsEqualGUID(subtype, &MFVideoFormat_MP4V)) return L"MPEG-4 Part 2";
+        return L"未知视频编码";
+    }
+    if (IsEqualGUID(major, &MFMediaType_Audio)) {
+        if (IsEqualGUID(subtype, &MFAudioFormat_AAC)) return L"AAC";
+        if (IsEqualGUID(subtype, &MFAudioFormat_MP3)) return L"MP3";
+        if (IsEqualGUID(subtype, &MFAudioFormat_WMAudioV8)) return L"WMA 8";
+        if (IsEqualGUID(subtype, &MFAudioFormat_WMAudioV9)) return L"WMA 9";
+        if (IsEqualGUID(subtype, &MFAudioFormat_PCM)) return L"PCM";
+        if (IsEqualGUID(subtype, &MFAudioFormat_Float)) return L"PCM Float";
+        if (IsEqualGUID(subtype, &MFAudioFormat_FLAC)) return L"FLAC";
+        if (IsEqualGUID(subtype, &MFAudioFormat_Dolby_AC3)) return L"AC-3";
+        return L"未知音频编码";
+    }
+    StringFromGUID2(subtype, unknown, (int)unknownCch);
+    return unknown;
+}
+
+static void FormatBitrate(UINT64 bitsPerSecond, WCHAR *text, size_t textCch) {
+    if (!bitsPerSecond) wcscpy_s(text, textCch, L"未提供");
+    else if (bitsPerSecond >= 1000000)
+        _snwprintf_s(text, textCch, _TRUNCATE, L"%.2f Mbps", bitsPerSecond / 1000000.0);
+    else
+        _snwprintf_s(text, textCch, _TRUNCATE, L"%llu kbps", (unsigned long long)((bitsPerSecond + 500) / 1000));
+}
+
+static BOOL ReadStreamGuid(IMFMediaEngineEx *engine, DWORD stream, REFGUID attribute, GUID *value) {
+    PROPVARIANT prop;
+    HRESULT hr;
+    PropVariantInit(&prop);
+    hr = IMFMediaEngineEx_GetStreamAttribute(engine, stream, attribute, &prop);
+    if (SUCCEEDED(hr) && prop.vt == VT_CLSID && prop.puuid) *value = *prop.puuid;
+    else hr = E_FAIL;
+    PropVariantClear(&prop);
+    return SUCCEEDED(hr);
+}
+
+static UINT64 ReadStreamBitrate(IMFMediaEngineEx *engine, DWORD stream, const GUID *major) {
+    PROPVARIANT prop;
+    UINT64 bitrate = 0;
+    PropVariantInit(&prop);
+    if (SUCCEEDED(IMFMediaEngineEx_GetStreamAttribute(engine, stream, &MF_MT_AVG_BITRATE, &prop))) {
+        if (prop.vt == VT_UI4) bitrate = prop.ulVal;
+        else if (prop.vt == VT_UI8) bitrate = prop.uhVal.QuadPart;
+    }
+    PropVariantClear(&prop);
+    if (!bitrate && IsEqualGUID(major, &MFMediaType_Audio)) {
+        PropVariantInit(&prop);
+        if (SUCCEEDED(IMFMediaEngineEx_GetStreamAttribute(engine, stream, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &prop))) {
+            if (prop.vt == VT_UI4) bitrate = (UINT64)prop.ulVal * 8;
+            else if (prop.vt == VT_UI8) bitrate = prop.uhVal.QuadPart * 8;
+        }
+        PropVariantClear(&prop);
+    }
+    return bitrate;
+}
+
+static void UpdateMediaInfo(void) {
+    IMFMediaEngineEx *engineEx = NULL;
+    WCHAR videoCodec[64] = L"未找到", audioCodec[64] = L"未找到";
+    WCHAR videoRate[40] = L"未提供", audioRate[40] = L"未提供";
+    WCHAR info[MAX_PATH + 320];
+    DWORD streamCount = 0, width = 0, height = 0;
+    UINT64 videoBitrate = 0, audioBitrate = 0;
+    BOOL hasVideo = FALSE, hasAudio = FALSE;
+    if (g_current == (UINT)-1 || g_current >= g_fileCount || !g_engine) {
+        SetWindowTextW(g_infoPanel, L"当前没有正在播放的视频");
+        return;
+    }
+    if (IMFMediaEngine_GetReadyState(g_engine) < MF_MEDIA_ENGINE_READY_HAVE_METADATA) {
+        SetWindowTextW(g_infoPanel, L"正在读取媒体信息…");
+        return;
+    }
+    if (FAILED(IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx))) {
+        SetWindowTextW(g_infoPanel, L"正在读取媒体信息…");
+        return;
+    }
+    if (SUCCEEDED(IMFMediaEngineEx_GetNumberOfStreams(engineEx, &streamCount))) {
+        for (DWORD i = 0; i < streamCount; ++i) {
+            GUID major, subtype;
+            WCHAR unknown[64] = L"";
+            const WCHAR *codec;
+            if (!ReadStreamGuid(engineEx, i, &MF_MT_MAJOR_TYPE, &major) ||
+                !ReadStreamGuid(engineEx, i, &MF_MT_SUBTYPE, &subtype)) continue;
+            codec = CodecName(&major, &subtype, unknown, _countof(unknown));
+            if (IsEqualGUID(&major, &MFMediaType_Video) && !hasVideo) {
+                wcscpy_s(videoCodec, _countof(videoCodec), codec);
+                videoBitrate = ReadStreamBitrate(engineEx, i, &major);
+                hasVideo = TRUE;
+            } else if (IsEqualGUID(&major, &MFMediaType_Audio) && !hasAudio) {
+                wcscpy_s(audioCodec, _countof(audioCodec), codec);
+                audioBitrate = ReadStreamBitrate(engineEx, i, &major);
+                hasAudio = TRUE;
+            }
+        }
+    }
+    IMFMediaEngineEx_GetNativeVideoSize(engineEx, &width, &height);
+    IMFMediaEngineEx_Release(engineEx);
+    FormatBitrate(videoBitrate, videoRate, _countof(videoRate));
+    FormatBitrate(audioBitrate, audioRate, _countof(audioRate));
+    if (width && height) {
+        WCHAR dimensions[32];
+        _snwprintf_s(dimensions, _countof(dimensions), _TRUNCATE, L"%lu×%lu", width, height);
+        _snwprintf_s(info, _countof(info), _TRUNCATE,
+            L"文件：%s\r\n视频：%s · %s · %s\r\n音频：%s · %s",
+            PathFindFileNameW(g_files[g_current]), videoCodec, dimensions, videoRate, audioCodec, audioRate);
+    } else {
+        _snwprintf_s(info, _countof(info), _TRUNCATE,
+            L"文件：%s\r\n视频：%s · %s\r\n音频：%s · %s",
+            PathFindFileNameW(g_files[g_current]), videoCodec, videoRate, audioCodec, audioRate);
+    }
+    SetWindowTextW(g_infoPanel, info);
+}
+
+static void ToggleMediaInfo(void) {
+    g_infoVisible = !g_infoVisible;
+    if (g_infoVisible) UpdateMediaInfo();
+    if (g_infoPanel) ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOW : SW_HIDE);
+}
+
 static void ArmPreviewTimer(void) {
     KillTimer(g_main, TIMER_PREVIEW);
     if (g_engine && g_current != (UINT)-1 && g_previewSeconds > 0)
@@ -126,6 +259,7 @@ static void LayoutChildren(void) {
         if (g_list) ShowWindow(g_list, SW_HIDE);
         if (g_status) ShowWindow(g_status, SW_HIDE);
         MoveWindow(g_video, 0, 0, width, height, TRUE);
+        if (g_infoPanel) MoveWindow(g_infoPanel, 28, 28, 580, 132, TRUE);
     } else {
         if (g_list) {
             MoveWindow(g_list, 10, 36, left - 20, height - 78, TRUE);
@@ -136,7 +270,9 @@ static void LayoutChildren(void) {
             ShowWindow(g_status, SW_SHOW);
         }
         MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
+        if (g_infoPanel) MoveWindow(g_infoPanel, left + 24, 24, 580, 132, TRUE);
     }
+    if (g_infoPanel) ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOW : SW_HIDE);
 }
 
 static void ToggleFullscreen(void) {
@@ -400,8 +536,18 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             10, 36, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
             10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
+        g_infoPanel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
+            28, 28, 580, 132, hwnd, (HMENU)103, GetModuleHandleW(NULL), NULL);
+        g_infoBrush = CreateSolidBrush(RGB(18, 18, 18));
         RefreshPlaylist(NULL);
         return 0;
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lParam == g_infoPanel) {
+            SetTextColor((HDC)wParam, RGB(245, 245, 245));
+            SetBkColor((HDC)wParam, RGB(18, 18, 18));
+            return (LRESULT)g_infoBrush;
+        }
+        break;
     case WM_SIZE:
         LayoutChildren();
         return 0;
@@ -426,6 +572,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     case WM_APP_MEDIA_EVENT:
         if (wParam == MF_MEDIA_ENGINE_EVENT_ENDED) { KillTimer(hwnd, TIMER_PREVIEW); NextVideo(); }
         else if (wParam == MF_MEDIA_ENGINE_EVENT_ERROR) SetStatus(L"视频解码失败或格式不受支持");
+        else if (g_infoVisible && (wParam == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA || wParam == MF_MEDIA_ENGINE_EVENT_LOADEDDATA)) UpdateMediaInfo();
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_PREVIEW);
@@ -438,6 +585,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (g_dxgiManager) IMFDXGIDeviceManager_Release(g_dxgiManager);
         if (g_d3dContext) ID3D11DeviceContext_Release(g_d3dContext);
         if (g_d3dDevice) ID3D11Device_Release(g_d3dDevice);
+        if (g_infoBrush) DeleteObject(g_infoBrush);
         MFShutdown();
         CoUninitialize();
         PostQuitMessage(0);
@@ -495,6 +643,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             case VK_RETURN: ToggleFullscreen(); continue;
             case 'L': OpenFileSelection(); continue;
             case 'R': ToggleRandomMode(); continue;
+            case VK_TAB: ToggleMediaInfo(); continue;
             case VK_SPACE: NextVideo(); continue;
             case '0': case VK_NUMPAD0: SetPreviewMode(0); continue;
             case '1': case VK_NUMPAD1: SetPreviewMode(10); continue;
