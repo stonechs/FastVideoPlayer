@@ -60,3 +60,9 @@ HEVC 硬件解码、不同设备的功耗、长期连续播放稳定性和多种
 - map 检查仍有少量 CRT 启动/安全检查成员来自 `msvcrt.lib`。这是保留标准 CRT 初始化与 `/GS` 栈保护所需的静态部分，并非整套 C 运行库静态链接。
 - x64 PE 异常目录仍存在（包含 `.pdata` / `.xdata` 栈展开信息）；`/EHs-c-` 不会、也不应删除 Windows x64 ABI 所需的展开元数据。CRT 启动仍导入 VCRuntime 异常辅助函数，因此不能声称所有异常处理代码均已删除。
 - 正式构建与隐藏无头冒烟测试通过；未打开可见窗口。`git diff --check` 通过。
+
+## 2026-12-10 增加 x86 交付件
+
+- `build\build.bat` 现在依次构建 x64 与 x86；交付名分别为 `dist\FastVideoPlayer.exe` 和 `dist\FastVideoPlayer-x86.exe`，对象文件分开放在 `work\x64\`、`work\x86\`。
+- 当前产物大小：x64 32,256 B；x86 27,136 B。PE 检查确认机器类型分别为 AMD64 与 I386。
+- 两个版本均通过隐藏无头冒烟测试；`git diff --check` 通过。未打开可见窗口。

@@ -10,7 +10,7 @@ FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器
 build\build.bat
 ```
 
-最小体积构建使用 LLVM Clang/LLD 的 `/MD` 动态 C 运行库模式，并使用 Visual Studio 2022 Build Tools x64 提供 Windows SDK 和系统导入库；生成 `dist\FastVideoPlayer.exe`，中间文件放入 `work\`。`/EHs-c-` 关闭语言级 C++ 异常；x64 系统栈展开元数据仍保留。
+最小体积构建使用 LLVM Clang/LLD 的 `/MD` 动态 C 运行库模式，并使用 Visual Studio 2022 Build Tools 提供 Windows SDK 和系统导入库；同时生成 x64 `dist\FastVideoPlayer.exe` 和 x86 `dist\FastVideoPlayer-x86.exe`，中间文件分别放入 `work\x64\` 与 `work\x86\`。`/EHs-c-` 关闭语言级 C++ 异常；x64 系统栈展开元数据仍保留。
 
 构建后可运行隐藏冒烟测试，不会显示播放器窗口：
 
