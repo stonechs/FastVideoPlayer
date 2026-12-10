@@ -155,7 +155,7 @@ typedef struct NotifyObject {
     HWND hwnd;
 } NotifyObject;
 
-static HWND g_main, g_video, g_list, g_status, g_infoPanel;
+static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
 static WNDPROC g_videoOriginalProc;
 static HBRUSH g_infoBrush, g_listBrush;
 static IMFMediaEngine *g_engine;
@@ -175,6 +175,7 @@ static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_fullscreenTransition = FALSE;
+static BOOL g_playlistVisible = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
 static int g_smokeExitCode = 0;
 static int g_smokePhase = 0;
@@ -189,6 +190,7 @@ static HRESULT DrawInfoOverlay(void);
 static HRESULT UpdateDCompVideoSurface(void);
 static HRESULT DetachDCompVideoSurface(void);
 static void ScheduleDCompRefresh(void);
+static void ToggleFullscreen(void);
 
 static void ConfigureWindowChrome(HWND hwnd) {
     BOOL darkMode = TRUE;
@@ -420,29 +422,43 @@ static void SetPreviewMode(UINT seconds) {
 
 static void LayoutChildren(void) {
     RECT rc;
-    int width, height, left = 300;
+    int width, height;
     if (!g_main || !g_video) return;
     GetClientRect(g_main, &rc);
     width = rc.right - rc.left;
     height = rc.bottom - rc.top;
     if (g_fullscreen) {
+        if (g_playlistPanel) ShowWindow(g_playlistPanel, SW_HIDE);
         if (g_list) ShowWindow(g_list, SW_HIDE);
         if (g_status) ShowWindow(g_status, SW_HIDE);
         MoveWindow(g_video, 0, 0, width, height, TRUE);
     } else {
+        const int panelWidth = min(300, max(0, width - 200));
         const int listTop = 8;
         const int statusHeight = 44;
         const int statusY = height - statusHeight - 8;
-        if (g_list) {
-            MoveWindow(g_list, 10, listTop, left - 20,
-                max(0, statusY - listTop - 4), TRUE);
-            ShowWindow(g_list, SW_SHOW);
+        int videoWidth = width;
+        if (g_playlistVisible) {
+            videoWidth = width - panelWidth;
+            if (g_playlistPanel) {
+                MoveWindow(g_playlistPanel, videoWidth, 0, panelWidth, height, TRUE);
+                ShowWindow(g_playlistPanel, SW_SHOW);
+            }
+            if (g_list) {
+                MoveWindow(g_list, videoWidth + 8, listTop, max(0, panelWidth - 16),
+                    max(0, statusY - listTop - 4), TRUE);
+                ShowWindow(g_list, SW_SHOW);
+            }
+            if (g_status) {
+                MoveWindow(g_status, videoWidth + 8, statusY, max(0, panelWidth - 16), statusHeight, TRUE);
+                ShowWindow(g_status, SW_SHOW);
+            }
+        } else {
+            if (g_playlistPanel) ShowWindow(g_playlistPanel, SW_HIDE);
+            if (g_list) ShowWindow(g_list, SW_HIDE);
+            if (g_status) ShowWindow(g_status, SW_HIDE);
         }
-        if (g_status) {
-            MoveWindow(g_status, 10, statusY, left - 20, statusHeight, TRUE);
-            ShowWindow(g_status, SW_SHOW);
-        }
-        MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
+        MoveWindow(g_video, 0, 0, max(0, videoWidth), height, TRUE);
     }
     if (!g_dcompReady && g_infoPanel) {
         SetWindowPos(g_infoPanel, HWND_TOP,
@@ -455,6 +471,20 @@ static void ScheduleDCompRefresh(void) {
     if (!g_main || !g_dcompReady) return;
     KillTimer(g_main, TIMER_DCOMP_REFRESH);
     SetTimer(g_main, TIMER_DCOMP_REFRESH, 100, NULL);
+}
+
+static void TogglePlaylist(void) {
+    if (g_fullscreen) {
+        g_playlistVisible = TRUE;
+        ToggleFullscreen();
+    } else {
+        BOOL wasTransition = g_fullscreenTransition;
+        g_playlistVisible = !g_playlistVisible;
+        g_fullscreenTransition = TRUE;
+        LayoutChildren();
+        g_fullscreenTransition = wasTransition;
+        ScheduleDCompRefresh();
+    }
 }
 
 static void ToggleFullscreen(void) {
@@ -616,6 +646,7 @@ static HRESULT UpdateDCompVideoSurface(void) {
     IUnknown *surface = NULL;
     HANDLE swapchain = NULL;
     RECT dest;
+    MFVideoNormalizedRect source = { 0.0f, 0.0f, 1.0f, 1.0f };
     HRESULT hr;
     if (!g_dcompReady || !g_engine) return E_UNEXPECTED;
     hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
@@ -627,7 +658,24 @@ static HRESULT UpdateDCompVideoSurface(void) {
         GetClientRect(g_video, &dest);
         if (dest.right <= 0) dest.right = 640;
         if (dest.bottom <= 0) dest.bottom = 480;
-        hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &dest, NULL);
+        if (!g_fullscreen) {
+            DWORD aspectWidth = 0, aspectHeight = 0;
+            if (SUCCEEDED(IMFMediaEngineEx_GetVideoAspectRatio(engineEx, &aspectWidth, &aspectHeight)) &&
+                    aspectWidth > 0 && aspectHeight > 0) {
+                double sourceAspect = (double)aspectWidth / (double)aspectHeight;
+                double destinationAspect = (double)(dest.right - dest.left) / (double)(dest.bottom - dest.top);
+                if (destinationAspect > 0.0 && sourceAspect > destinationAspect) {
+                    float visibleWidth = (float)(destinationAspect / sourceAspect);
+                    source.left = (1.0f - visibleWidth) * 0.5f;
+                    source.right = 1.0f - source.left;
+                } else if (destinationAspect > 0.0 && sourceAspect < destinationAspect) {
+                    float visibleHeight = (float)(sourceAspect / destinationAspect);
+                    source.top = (1.0f - visibleHeight) * 0.5f;
+                    source.bottom = 1.0f - source.top;
+                }
+            }
+        }
+        hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, &source, &dest, NULL);
     }
     if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_GetVideoSwapchainHandle(engineEx, &swapchain);
     if (SUCCEEDED(hr) && swapchain) hr = DCompCreateSurfaceFromHandle(g_dcompDevice, swapchain, &surface);
@@ -899,11 +947,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)100, GetModuleHandleW(NULL), NULL);
         if (g_video) g_videoOriginalProc = (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoWindowProc);
+        g_playlistPanel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_BLACKRECT,
+            0, 0, 1, 1, hwnd, (HMENU)104, GetModuleHandleW(NULL), NULL);
         g_list = CreateWindowExW(0, L"LISTBOX", NULL,
             WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
-            10, 8, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
+            0, 8, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
+            0, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
         RefreshPlaylist(NULL);
         return 0;
     case WM_SIZE:
@@ -1131,7 +1181,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             case VK_ESCAPE: DestroyWindow(g_main); continue;
             case 'F':
             case VK_RETURN: ToggleFullscreen(); continue;
-            case 'L': OpenFileSelection(); continue;
+            case 'L':
+                if (GetKeyState(VK_CONTROL) & 0x8000) OpenFileSelection();
+                else TogglePlaylist();
+                continue;
             case 'R': ToggleRandomMode(); continue;
             case VK_TAB: ToggleMediaInfo(); continue;
             case VK_SPACE: NextVideo(); continue;
