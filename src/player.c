@@ -177,6 +177,7 @@ static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_fullscreenTransition = FALSE;
 static BOOL g_playlistVisible = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
+static BOOL g_headlessSmokeSelect = FALSE;
 static int g_smokeExitCode = 0;
 static int g_smokePhase = 0;
 static BOOL g_infoVisible = FALSE;
@@ -904,11 +905,26 @@ static void ToggleRandomMode(void) {
     }
 }
 
+static BOOL SelectAndPlay(const WCHAR *selected) {
+    WCHAR directory[MAX_PATH];
+    UINT i;
+    if (!selected || !selected[0]) return FALSE;
+    wcscpy_s(directory, MAX_PATH, selected);
+    PathRemoveFileSpecW(directory);
+    RefreshPlaylist(directory);
+    for (i = 0; i < g_fileCount; ++i) {
+        if (_wcsicmp(g_files[i], selected) == 0) {
+            PlayAt(i);
+            return TRUE;
+        }
+    }
+    SetStatus(L"所选视频未能加入播放列表");
+    return FALSE;
+}
+
 static void OpenFileSelection(void) {
     OPENFILENAMEW ofn = { 0 };
     WCHAR selected[MAX_PATH] = L"";
-    WCHAR directory[MAX_PATH];
-    UINT i;
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_main;
     ofn.lpstrFilter = L"MP4 视频 (*.mp4)\0*.mp4\0所有文件 (*.*)\0*.*\0\0";
@@ -918,16 +934,7 @@ static void OpenFileSelection(void) {
     ofn.lpstrTitle = L"选择 MP4 视频";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return;
-    wcscpy_s(directory, MAX_PATH, selected);
-    PathRemoveFileSpecW(directory);
-    RefreshPlaylist(directory);
-    for (i = 0; i < g_fileCount; ++i) {
-        if (_wcsicmp(g_files[i], selected) == 0) {
-            PlayAt(i);
-            return;
-        }
-    }
-    SetStatus(L"所选视频未能加入播放列表");
+    SelectAndPlay(selected);
 }
 
 static void PreviousVideo(void) {
@@ -1237,6 +1244,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     HRESULT hr;
     (void)previous; (void)showCommand;
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
+    g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
     hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) return 1;
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -1273,6 +1281,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             g_smokeExitCode = 40;
             DestroyWindow(hwnd);
             return g_smokeExitCode;
+        }
+        if (!g_fileCount) {
+            g_smokeExitCode = 41;
+            DestroyWindow(hwnd);
+            return g_smokeExitCode;
+        }
+        if (g_headlessSmokeSelect) {
+            WCHAR selected[MAX_PATH];
+            wcscpy_s(selected, MAX_PATH, g_files[0]);
+            if (!SelectAndPlay(selected) || g_current != 0) {
+                g_smokeExitCode = 42;
+                DestroyWindow(hwnd);
+                return g_smokeExitCode;
+            }
         }
         if (g_fileCount) {
             g_volume = 0.0;

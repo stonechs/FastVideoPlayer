@@ -10,7 +10,7 @@ FastVideoPlayer V1.0.1 是基于纯 C、Win32、Media Foundation `IMFMediaEngine
 
 ## 构建与验证
 
-- 构建命令：`build\build.bat`；输出：`dist\FastVideoPlayer.exe`。
+- 构建命令：`build\build.bat`；输出：`dist\FastVideoPlayer.exe`（x64）和 `dist\FastVideoPlayer-x86-msvcrt.exe`（x86）。
 - 工具链：Visual Studio 2022 Build Tools x64，MSVC 14.44.35207，Windows SDK 10.0.26100.0。
 - 无头测试：`.\tools\smoke_test.ps1 -Executable .\dist\FastVideoPlayer.exe`。
 - V1.0.0 使用 `4test` 样片验证了隐藏启动、媒体元数据/交换链更新、静音播放时切换视频和窗口/全屏往返；测试退出码为 0。
@@ -66,3 +66,10 @@ HEVC 硬件解码、不同设备的功耗、长期连续播放稳定性和多种
 - `build\build.bat` 现在依次构建 x64 与 x86；交付名分别为 `dist\FastVideoPlayer.exe` 和 `dist\FastVideoPlayer-x86.exe`，对象文件分开放在 `work\x64\`、`work\x86\`。
 - 当前产物大小：x64 32,256 B；x86 27,136 B。PE 检查确认机器类型分别为 AMD64 与 I386。
 - 两个版本均通过隐藏无头冒烟测试；`git diff --check` 通过。未打开可见窗口。
+
+## 2026-12-10 x86 CRT 启动组合修正
+
+- x86 原型改用 LLVM GNU ABI、自定义入口和系统 `msvcrt.dll`，不再跳过 MSVC/UCRT 初始化后调用 UCRT 函数；x64 构建保持原样。
+- x86 产物另存为 `dist\FastVideoPlayer-x86-msvcrt.exe`，暂不覆盖原 `FastVideoPlayer-x86.exe`。
+- 增加 `--smoke-select` 无头路径，覆盖选择文件后的目录重扫、列表路径匹配及启动播放；无 MP4 时冒烟测试现返回失败码，避免空列表假通过。
+- 验证：`build\build.bat` 成功；x86 `--smoke-test`、`--smoke-test --smoke-select` 与 x64 普通冒烟均通过；空目录返回 41。PE 确认为 I386，依赖系统 DLL 与 `msvcrt.dll`，无 UCRT/VCRUNTIME。未打开可见窗口。
