@@ -10,7 +10,7 @@ FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器
 build\build.bat
 ```
 
-构建使用 Visual Studio 2022 Build Tools x64 和 Windows SDK，生成 `dist\FastVideoPlayer.exe`，中间文件放入 `work\`。
+最小体积构建使用 LLVM Clang/LLD，并使用 Visual Studio 2022 Build Tools x64 提供 Windows SDK 和系统导入库；生成 `dist\FastVideoPlayer.exe`，中间文件放入 `work\`。
 
 构建后可运行隐藏冒烟测试，不会显示播放器窗口：
 
