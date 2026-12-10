@@ -408,12 +408,16 @@ static void LayoutChildren(void) {
         if (g_status) ShowWindow(g_status, SW_HIDE);
         MoveWindow(g_video, 0, 0, width, height, TRUE);
     } else {
+        const int listTop = 8;
+        const int statusHeight = 44;
+        const int statusY = height - statusHeight - 8;
         if (g_list) {
-            MoveWindow(g_list, 10, 36, left - 20, height - 78, TRUE);
+            MoveWindow(g_list, 10, listTop, left - 20,
+                max(0, statusY - listTop - 4), TRUE);
             ShowWindow(g_list, SW_SHOW);
         }
         if (g_status) {
-            MoveWindow(g_status, 10, height - 32, left - 20, 24, TRUE);
+            MoveWindow(g_status, 10, statusY, left - 20, statusHeight, TRUE);
             ShowWindow(g_status, SW_SHOW);
         }
         MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
@@ -724,9 +728,9 @@ static void PlayAt(UINT index) {
     {
         WCHAR msg[MAX_PATH + 80];
         if (g_previewSeconds > 0)
-            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s%u 秒试播 · %s", g_randomMode ? L"随机 · " : L"", g_previewSeconds, PathFindFileNameW(g_files[index]));
+            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s%u 秒试播 ·\r\n%s", g_randomMode ? L"随机 · " : L"", g_previewSeconds, PathFindFileNameW(g_files[index]));
         else
-            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s连续播放 · %s", g_randomMode ? L"随机 · " : L"", PathFindFileNameW(g_files[index]));
+            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s连续播放 ·\r\n%s", g_randomMode ? L"随机 · " : L"", PathFindFileNameW(g_files[index]));
         SetStatus(msg);
     }
 }
@@ -858,8 +862,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (g_video) g_videoOriginalProc = (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoWindowProc);
         g_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
             WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
-            10, 36, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
-        g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
+            10, 8, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
+        g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
             10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
         RefreshPlaylist(NULL);
         return 0;
