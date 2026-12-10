@@ -438,12 +438,13 @@ static void ToggleFullscreen(void) {
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi);
         SetWindowLongPtrW(g_main, GWL_STYLE, g_windowStyle & ~(LONG_PTR)WS_OVERLAPPEDWINDOW);
+        g_fullscreen = TRUE;
         SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
             mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
             SWP_FRAMECHANGED | (g_headlessSmokeTest ? SWP_NOACTIVATE : SWP_SHOWWINDOW));
-        g_fullscreen = TRUE;
     } else {
         SetWindowLongPtrW(g_main, GWL_STYLE, g_windowStyle ? g_windowStyle : (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        g_fullscreen = FALSE;
         if (g_headlessSmokeTest) {
             int width = g_placement.rcNormalPosition.right - g_placement.rcNormalPosition.left;
             int height = g_placement.rcNormalPosition.bottom - g_placement.rcNormalPosition.top;
@@ -454,7 +455,6 @@ static void ToggleFullscreen(void) {
             SetWindowPos(g_main, NULL, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         }
-        g_fullscreen = FALSE;
     }
     LayoutChildren();
     /* WM_SIZE can run before g_fullscreen changes; refresh once final layout is applied. */
@@ -1013,10 +1013,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     hwnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1000, 650, NULL, NULL, instance, NULL);
     if (!hwnd) { MFShutdown(); CoUninitialize(); return 4; }
-    if (!g_headlessSmokeTest) {
-        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        UpdateWindow(hwnd);
-    }
     hr = CreateMediaEngine(g_video);
     if (FAILED(hr)) {
         if (!g_headlessSmokeTest) {
@@ -1053,6 +1049,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
         PlayAt(0);
         ToggleFullscreen();
     } else if (!g_headlessSmokeTest) {
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        UpdateWindow(hwnd);
         SetStatus(L"当前工作目录没有 MP4，请选择一个视频");
         OpenFileSelection();
         if (g_current != (UINT)-1) ToggleFullscreen();
