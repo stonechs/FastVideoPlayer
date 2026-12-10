@@ -482,7 +482,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
         PlayAt(0);
         ToggleFullscreen();
     } else {
-        SetStatus(L"工作目录中放入 MP4 文件后重新启动播放器");
+        SetStatus(L"当前工作目录没有 MP4，请选择一个视频");
+        OpenFileSelection();
+        if (g_current != (UINT)-1) ToggleFullscreen();
     }
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
