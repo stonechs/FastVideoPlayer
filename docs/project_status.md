@@ -19,7 +19,8 @@
 - 2026-12-10：针对 Tab 信息层间歇显示黑框，将 DirectComposition `BeginDraw` 返回的表面偏移应用到绘制坐标；用户确认反复切换信息层正常。
 - 2026-12-10：Tab 信息层改用预乘 Alpha 的 DirectComposition 表面和 Direct2D/DirectWrite 绘制，背景透明、白字带轻微黑色阴影；用户确认透明叠层视觉正常。
 - 2026-12-10：修复窗口/全屏切换后视频交换链尺寸偶尔停留在切换中间态的问题：最终子窗口布局完成后再次调用 `UpdateDCompVideoSurface`。无头冒烟测试已验证窗口/全屏往返时刷新成功；真实屏幕上的灰边消失情况待用户确认。
-- 2026-12-10：新增 `--smoke-test` 隐藏冒烟入口和 `tools\smoke_test.ps1`。使用 `4test` 样片验证程序初始化、元数据/交换链更新及窗口/全屏往返，退出码 0；没有显示或操作播放器窗口。之后每次构建后运行 `tools\smoke_test.ps1 -Executable <exe路径>`。
+- 2026-12-10：新增 `--smoke-test` 隐藏冒烟入口和 `tools\smoke_test.ps1`。使用 `4test` 样片验证初始化、元数据/交换链更新、静音播放时切到另一个视频、窗口/全屏往返，退出码 0；没有显示或操作播放器窗口。之后每次构建后运行 `tools\smoke_test.ps1 -Executable <exe路径>`。
+- 2026-12-10：视频切换前暂停旧源、从 DirectComposition 视觉树摘除旧视频表面并提交，再释放旧表面引用后调用 `SetSource`。使用上述静音播放中切换到另一个样片的冒烟路径通过；卡死根因尚未由用户复测确认。
 
 ## 下一步
 

@@ -142,6 +142,7 @@ static void DCompRelease(DCompUnknown *object) {
 #define MAX_FILES 2048
 #define TIMER_PREVIEW 1
 #define TIMER_SMOKE 2
+#define TIMER_SMOKE_SWITCH 3
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 
@@ -172,6 +173,7 @@ static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
 static int g_smokeExitCode = 0;
+static int g_smokePhase = 0;
 static BOOL g_infoVisible = FALSE;
 static WCHAR g_infoText[MAX_PATH + 320];
 static LONG_PTR g_windowStyle;
@@ -180,6 +182,7 @@ static double g_volume = 0.7;
 
 static HRESULT DrawInfoOverlay(void);
 static HRESULT UpdateDCompVideoSurface(void);
+static HRESULT DetachDCompVideoSurface(void);
 
 static HRESULT STDMETHODCALLTYPE Notify_QueryInterface(IMFMediaEngineNotify *self, REFIID iid, void **out);
 static ULONG STDMETHODCALLTYPE Notify_AddRef(IMFMediaEngineNotify *self);
@@ -614,6 +617,18 @@ static HRESULT UpdateDCompVideoSurface(void) {
     return hr;
 }
 
+static HRESULT DetachDCompVideoSurface(void) {
+    HRESULT hr;
+    if (!g_dcompSurface || !g_dcompReady) return S_OK;
+    hr = DCompSetContent(g_mediaVisual, NULL);
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+    if (SUCCEEDED(hr)) {
+        IUnknown_Release(g_dcompSurface);
+        g_dcompSurface = NULL;
+    }
+    return hr;
+}
+
 static HRESULT DrawInfoOverlay(void) {
     IDXGISurface *surface = NULL;
     ID2D1RenderTarget *target = NULL;
@@ -682,7 +697,13 @@ static void PlayAt(UINT index) {
     HRESULT hr;
     if (!g_engine || index >= g_fileCount) return;
     KillTimer(g_main, TIMER_PREVIEW);
-    if (g_current != (UINT)-1) IMFMediaEngine_Pause(g_engine);
+    g_playWhenVisualReady = FALSE;
+    g_visualPlaybackReady = FALSE;
+    if (g_current != (UINT)-1) {
+        IMFMediaEngine_Pause(g_engine);
+        if (FAILED(DetachDCompVideoSurface()))
+            SetStatus(L"旧视频画面尚未释放，将在新画面就绪后替换");
+    }
     g_current = index;
     if (g_list) SendMessageW(g_list, LB_SETCURSEL, index, 0);
     if (FAILED(UrlCreateFromPathW(g_files[index], uri, &uriChars, 0))) {
@@ -865,18 +886,36 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             DestroyWindow(hwnd);
             return 0;
         }
+        if (wParam == TIMER_SMOKE_SWITCH) {
+            KillTimer(hwnd, TIMER_SMOKE_SWITCH);
+            if (g_smokePhase == 1 && g_current != (UINT)-1) {
+                UINT current = g_fileCount > 1 ? (g_current + 1) % g_fileCount : g_current;
+                g_smokePhase = 2;
+                PlayAt(current);
+                if (!g_playWhenVisualReady) {
+                    g_smokeExitCode = 35;
+                    DestroyWindow(hwnd);
+                }
+            }
+            return 0;
+        }
         if (wParam == TIMER_PREVIEW) {
             KillTimer(hwnd, TIMER_PREVIEW);
             NextVideo();
         }
         return 0;
     case WM_APP_MEDIA_EVENT:
-        if (wParam == MF_MEDIA_ENGINE_EVENT_ENDED) { KillTimer(hwnd, TIMER_PREVIEW); NextVideo(); }
+        if (wParam == MF_MEDIA_ENGINE_EVENT_ENDED) {
+            if (g_headlessSmokeTest) return 0;
+            KillTimer(hwnd, TIMER_PREVIEW);
+            NextVideo();
+        }
         else if (wParam == MF_MEDIA_ENGINE_EVENT_ERROR) {
             SetStatus(L"视频解码失败或格式不受支持");
             if (g_headlessSmokeTest) { g_smokeExitCode = 33; DestroyWindow(hwnd); }
         }
         else if (wParam == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) {
+            if (IMFMediaEngine_GetReadyState(g_engine) < MF_MEDIA_ENGINE_READY_HAVE_METADATA) return 0;
             HRESULT videoHr = S_OK;
             if (g_dcompReady) {
                 videoHr = UpdateDCompVideoSurface();
@@ -889,11 +928,23 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (g_headlessSmokeTest) {
                 g_playWhenVisualReady = FALSE;
                 if (FAILED(videoHr)) g_smokeExitCode = 31;
-                else {
+                else if (g_smokePhase == 0) {
+                    if (FAILED(IMFMediaEngine_Play(g_engine))) {
+                        g_smokeExitCode = 36;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    g_smokePhase = 1;
+                    SetTimer(hwnd, TIMER_SMOKE_SWITCH, 700, NULL);
+                    return 0;
+                } else if (g_smokePhase == 2) {
+                    g_smokePhase = 3;
                     ToggleFullscreen();
                     if (g_smokeExitCode == 0) ToggleFullscreen();
                 }
+                if (g_smokePhase != 3 && g_smokeExitCode == 0) return 0;
                 KillTimer(hwnd, TIMER_SMOKE);
+                KillTimer(hwnd, TIMER_SMOKE_SWITCH);
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -907,6 +958,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_PREVIEW);
         KillTimer(hwnd, TIMER_SMOKE);
+        KillTimer(hwnd, TIMER_SMOKE_SWITCH);
         if (g_infoPanel) { DestroyWindow(g_infoPanel); g_infoPanel = NULL; }
         if (g_engine) {
             IMFMediaEngine_Shutdown(g_engine);
