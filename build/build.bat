@@ -15,5 +15,5 @@ if not exist "%LLVM_BIN%\lld-link.exe" (
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
 if errorlevel 1 exit /b %errorlevel%
 set "PATH=%LLVM_BIN%;%PATH%"
-clang-cl.exe -fuse-ld=lld /nologo /TC /utf-8 /clang:-Oz /clang:-Wno-missing-field-initializers /clang:-Wno-missing-braces /clang:-Wno-unused-const-variable /clang:-Wno-unused-but-set-variable /Gy /Gw /W4 /wd4201 /Fo:work\ /Fe:dist\FastVideoPlayer.exe src\player.c /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /INCREMENTAL:NO /FIXED /DYNAMICBASE:NO /MANIFEST:NO /MERGE:.pdata=.rdata /MERGE:.fptable=.rdata /MERGE:_RDATA=.rdata
+clang-cl.exe -fuse-ld=lld /nologo /TC /utf-8 /MD /EHs-c- /clang:-Oz /clang:-Wno-missing-field-initializers /clang:-Wno-missing-braces /clang:-Wno-unused-const-variable /clang:-Wno-unused-but-set-variable /Gy /Gw /W4 /wd4201 /Fo:work\ /Fe:dist\FastVideoPlayer.exe src\player.c /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /INCREMENTAL:NO /FIXED /DYNAMICBASE:NO /MANIFEST:NO /MERGE:.pdata=.rdata /MERGE:.fptable=.rdata /MERGE:_RDATA=.rdata
 exit /b %errorlevel%

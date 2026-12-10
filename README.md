@@ -1,6 +1,6 @@
 # FastVideoPlayer V1.0.1
 
-FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器。播放和视频输出采用 Windows Media Foundation `IMFMediaEngine`、D3D11、DXGI 与 DirectComposition 系统组件，不依赖第三方运行库。
+FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器。播放和视频输出采用 Windows Media Foundation `IMFMediaEngine`、D3D11、DXGI 与 DirectComposition 系统组件。C 运行库采用动态链接；Windows 10 自带 UCRT，但目标机仍可能需要安装 Microsoft Visual C++ Runtime（提供 `VCRUNTIME140.dll`）。
 
 ## 构建
 
@@ -10,7 +10,7 @@ FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器
 build\build.bat
 ```
 
-最小体积构建使用 LLVM Clang/LLD，并使用 Visual Studio 2022 Build Tools x64 提供 Windows SDK 和系统导入库；生成 `dist\FastVideoPlayer.exe`，中间文件放入 `work\`。
+最小体积构建使用 LLVM Clang/LLD 的 `/MD` 动态 C 运行库模式，并使用 Visual Studio 2022 Build Tools x64 提供 Windows SDK 和系统导入库；生成 `dist\FastVideoPlayer.exe`，中间文件放入 `work\`。`/EHs-c-` 关闭语言级 C++ 异常；x64 系统栈展开元数据仍保留。
 
 构建后可运行隐藏冒烟测试，不会显示播放器窗口：
 
