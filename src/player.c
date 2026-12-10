@@ -154,7 +154,7 @@ typedef struct NotifyObject {
 
 static HWND g_main, g_video, g_list, g_status, g_infoPanel;
 static WNDPROC g_videoOriginalProc;
-static HBRUSH g_infoBrush;
+static HBRUSH g_infoBrush, g_listBrush;
 static IMFMediaEngine *g_engine;
 static ID2D1Factory *g_d2dFactory;
 static IUnknown *g_writeFactory;
@@ -855,12 +855,27 @@ static void DeleteSelectedVideo(void) {
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_CTLCOLORLISTBOX:
+        if ((HWND)lParam == g_list) {
+            SetTextColor((HDC)wParam, RGB(240, 240, 240));
+            SetBkColor((HDC)wParam, RGB(0, 0, 0));
+            return (LRESULT)(g_listBrush ? g_listBrush : GetStockObject(BLACK_BRUSH));
+        }
+        break;
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lParam == g_status) {
+            SetTextColor((HDC)wParam, RGB(240, 240, 240));
+            SetBkColor((HDC)wParam, RGB(0, 0, 0));
+            return (LRESULT)(g_listBrush ? g_listBrush : GetStockObject(BLACK_BRUSH));
+        }
+        break;
     case WM_CREATE:
         g_main = hwnd;
+        g_listBrush = CreateSolidBrush(RGB(0, 0, 0));
         g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)100, GetModuleHandleW(NULL), NULL);
         if (g_video) g_videoOriginalProc = (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoWindowProc);
-        g_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
+        g_list = CreateWindowExW(0, L"LISTBOX", NULL,
             WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
             10, 8, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
@@ -984,6 +999,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (g_d3dContext) ID3D11DeviceContext_Release(g_d3dContext);
         if (g_d3dDevice) ID3D11Device_Release(g_d3dDevice);
         if (g_infoBrush) DeleteObject(g_infoBrush);
+        if (g_listBrush) DeleteObject(g_listBrush);
         MFShutdown();
         CoUninitialize();
         PostQuitMessage(g_smokeExitCode);
