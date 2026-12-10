@@ -50,6 +50,7 @@ static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_infoVisible = FALSE;
+static WCHAR g_infoText[MAX_PATH + 320];
 static LONG_PTR g_windowStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.7;
@@ -171,7 +172,6 @@ static void UpdateMediaInfo(void) {
     IMFMediaEngineEx *engineEx = NULL;
     WCHAR videoCodec[64] = L"未找到", audioCodec[64] = L"未找到";
     WCHAR videoRate[40] = L"未提供", audioRate[40] = L"未提供";
-    WCHAR info[MAX_PATH + 320];
     DWORD streamCount = 0, width = 0, height = 0;
     UINT64 videoBitrate = 0, audioBitrate = 0;
     BOOL hasVideo = FALSE, hasAudio = FALSE;
@@ -213,21 +213,27 @@ static void UpdateMediaInfo(void) {
     if (width && height) {
         WCHAR dimensions[32];
         _snwprintf_s(dimensions, _countof(dimensions), _TRUNCATE, L"%lu×%lu", width, height);
-        _snwprintf_s(info, _countof(info), _TRUNCATE,
+        _snwprintf_s(g_infoText, _countof(g_infoText), _TRUNCATE,
             L"文件：%s\r\n视频：%s · %s · %s\r\n音频：%s · %s",
             PathFindFileNameW(g_files[g_current]), videoCodec, dimensions, videoRate, audioCodec, audioRate);
     } else {
-        _snwprintf_s(info, _countof(info), _TRUNCATE,
+        _snwprintf_s(g_infoText, _countof(g_infoText), _TRUNCATE,
             L"文件：%s\r\n视频：%s · %s\r\n音频：%s · %s",
             PathFindFileNameW(g_files[g_current]), videoCodec, videoRate, audioCodec, audioRate);
     }
-    SetWindowTextW(g_infoPanel, info);
+    SetWindowTextW(g_infoPanel, g_infoText);
+    if (g_infoVisible) SetWindowPos(g_infoPanel, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static void ToggleMediaInfo(void) {
     g_infoVisible = !g_infoVisible;
     if (g_infoVisible) UpdateMediaInfo();
-    if (g_infoPanel) ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOW : SW_HIDE);
+    if (g_infoPanel) {
+        ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
+        if (g_infoVisible) SetWindowPos(g_infoPanel, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
 }
 
 static void ArmPreviewTimer(void) {
@@ -259,7 +265,6 @@ static void LayoutChildren(void) {
         if (g_list) ShowWindow(g_list, SW_HIDE);
         if (g_status) ShowWindow(g_status, SW_HIDE);
         MoveWindow(g_video, 0, 0, width, height, TRUE);
-        if (g_infoPanel) MoveWindow(g_infoPanel, 28, 28, 580, 132, TRUE);
     } else {
         if (g_list) {
             MoveWindow(g_list, 10, 36, left - 20, height - 78, TRUE);
@@ -270,9 +275,12 @@ static void LayoutChildren(void) {
             ShowWindow(g_status, SW_SHOW);
         }
         MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
-        if (g_infoPanel) MoveWindow(g_infoPanel, left + 24, 24, 580, 132, TRUE);
     }
-    if (g_infoPanel) ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOW : SW_HIDE);
+    if (g_infoPanel) {
+        SetWindowPos(g_infoPanel, HWND_TOP,
+            g_fullscreen ? 28 : left + 24, 28, 580, 132, SWP_NOACTIVATE);
+        ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    }
 }
 
 static void ToggleFullscreen(void) {
@@ -536,7 +544,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             10, 36, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
             10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
-        g_infoPanel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
+        g_infoPanel = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | SS_LEFT | SS_NOPREFIX,
             28, 28, 580, 132, hwnd, (HMENU)103, GetModuleHandleW(NULL), NULL);
         g_infoBrush = CreateSolidBrush(RGB(18, 18, 18));
         RefreshPlaylist(NULL);
@@ -576,6 +585,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_PREVIEW);
+        if (g_infoPanel) { DestroyWindow(g_infoPanel); g_infoPanel = NULL; }
         if (g_engine) {
             IMFMediaEngine_Shutdown(g_engine);
             IMFMediaEngine_Release(g_engine);
