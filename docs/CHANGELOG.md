@@ -1,5 +1,13 @@
 # 发布记录
 
+## V1.0.1
+
+- 窗口模式播放列表移至右侧并默认隐藏；按 `L` 切换显示，`Ctrl+L` 打开文件选择框。
+- 窗口按视频宽高比调整，完整显示视频画面；打开列表时优先扩宽窗口容纳侧栏。
+- 合并快速全屏/窗口切换时重复的 DirectComposition 视频表面刷新，降低 UI 线程卡顿风险。
+- 添加暗色标题栏、黑色列表主题和可见的浮雕边框。
+- 验证：Visual Studio 2022 Build Tools x64 构建成功；使用 `4test` 样片完成无头冒烟测试；`git diff --check` 通过。未目视核验标题栏与边框效果。
+
 ## V1.0.0
 
 首个正式版本，基于纯 C、Win32、Media Foundation `IMFMediaEngine`、D3D11/DXGI 和 DirectComposition。
