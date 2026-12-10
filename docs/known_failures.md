@@ -1,5 +1,13 @@
 # 已知失败与尝试记录
 
+## 2026-12-10：快速全屏切换后 Media Engine 视频画面冻结且窗口无响应
+
+- 现场：用户报告视频停在开始画面，音频继续一段时间后停止，Windows 将窗口标为“未响应”。现场进程为 `dist\FastVideoPlayer-x86-msvcrt.exe`，与 V1.1 目录 x86 文件 SHA-256 一致；未结束或操作该进程。
+- 只读线程检查：窗口线程处于 Wait/Unknown、累计 CPU 约 0.33 秒；另一条高 CPU 线程的 Win32 起始地址落在系统 `msmpeg2vdec.dll`。Wait Chain Traversal 未报告循环依赖。没有线程栈，因此这只能说明窗口线程停在等待、媒体解码路径活跃，不能据此确认唯一根因。
+- 源码路径：`WM_SIZE`、全屏后的刷新定时器及 `MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA` 都可能在窗口线程同步调用 `IMFMediaEngineEx::UpdateVideoStream` 并取得交换链。微软的 DirectComposition 示例将 Media Engine 初始化/更新排入 MF 工作队列，并说明这样可避免锁反转。
+- 修正：V1.1.1 将 windowless swapchain 初始化和 `UpdateVideoStream` 移至 MF 工作队列；窗口线程收到完成消息后才更新 DirectComposition 内容。期间的新尺寸会合并处理，旧请求结果会被丢弃。
+- 验证：x64 播放/全屏切换和 x86 选择文件的隐藏冒烟测试通过。真实桌面快速切换仍需用户验证；无头测试不能证明目标机器上的显卡驱动/媒体解码器组合不再挂起。
+
 ## 2026-12-10：快速全屏/窗口切换偶发无响应
 
 - 现象：用户报告快速切换全屏和窗口时仍会偶发卡死；当前可见界面未复现，因此根因尚未由实机复现确认。
