@@ -8,12 +8,16 @@
 
 ## 验证
 
-- Visual Studio 2022 Build Tools x64 编译成功；应用进程启动并保持运行，未弹出初始化错误。
+- Visual Studio 2022 Build Tools x64 编译成功；修正 DirectComposition 偏移方法的 vtable 槽位后，播放器以 `4test` 为工作目录启动并保持运行超过 4 秒。
 - 空目录启动会弹出文件选择框；取消后按 Tab 可显示“当前没有正在播放的视频”。
-- Tab 信息面板使用播放器内部覆盖控件；无视频时验证显示/隐藏/再显示正常，且焦点没有转移。
-- `git diff --check` 通过。
-- 尚无工作区 MP4 样本，真实编码、码率和尺寸信息显示以及播放行为尚未验证。
+- Tab 信息采用 DirectComposition 视觉叠层，绘制在视频视觉上方；不创建单独顶层窗口。
+- 用户反馈普通 HWND 子控件仍被视频盖住。已将视频与信息面板改为同一 DirectComposition 视觉树；Media Engine 无窗口交换链在元数据就绪后关联到视频视觉。
+- 构建、`git diff --check` 通过。无头探针确认 DirectComposition 合成表面可通过 GDI 绘制，修正后的视觉偏移调用返回成功。
+- 用户反馈启动即退出；WER 记录故障模块为 `dcomp.dll`。手写 C vtable 的 `SetOffsetX/Y` 槽位曾有疑点；当前按 SDK 浮点重载槽位 3/5 修正。用户此前确认视频与信息叠层正常，但这次槽位修正尚未在实际运行中复核。
+- `4test` 样片元数据已读到 H.264/AVC、1280×720、614 kbps、AAC 129 kbps。
 - HEVC 硬件解码及功耗尚未验证。
+- 2026-12-10：针对 Tab 信息层间歇显示黑框，将 DirectComposition `BeginDraw` 返回的表面偏移应用到绘制坐标；用户确认反复切换信息层正常。
+- 2026-12-10：Tab 信息层改用预乘 Alpha 的 DirectComposition 表面和 Direct2D/DirectWrite 绘制，背景清为透明，白字增加轻微黑色阴影；用户确认透明叠层视觉正常。MSVC x64 独立构建及 `git diff --check` 通过。最终 SDK 槽位修正尚待用户下次启动复核。为避免覆盖仍在运行的旧 `dist\MP4.exe`，本次候选输出为 `work\MP4_formal.exe`；未启动播放器。
 
 ## 下一步
 

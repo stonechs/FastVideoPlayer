@@ -8,8 +8,10 @@
 #include <commdlg.h>
 #include <mfapi.h>
 #include <mfmediaengine.h>
+#include <d2d1.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -21,9 +23,120 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+
+typedef struct DCompUnknown { const void **lpVtbl; } DCompUnknown;
+static const GUID IID_IDCompositionDeviceLocal = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
+static const GUID IID_IDXGIDeviceLocal = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+static const GUID IID_IDXGISurfaceLocal = { 0xcafcb56c, 0x6ac3, 0x4889, { 0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec } };
+static const GUID IID_IDXGISurface1Local = { 0x4ae63092, 0x6327, 0x4c1b, { 0x80, 0xae, 0xbf, 0xe1, 0x2e, 0xa3, 0x2b, 0x86 } };
+static const GUID IID_IDWriteFactoryLocal = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+extern HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgiDevice, REFIID iid, void **device);
+extern HRESULT WINAPI DWriteCreateFactory(UINT32 factoryType, REFIID iid, IUnknown **factory);
+
+static HRESULT DWriteCreateTextFormat(IUnknown *factory, const WCHAR *family, void **format) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(IUnknown *, const WCHAR *, IUnknown *, UINT32, UINT32, UINT32, FLOAT, const WCHAR *, void **);
+    return ((Fn)((DCompUnknown *)factory)->lpVtbl[15])(factory, family, NULL, 400, 0, 5, 19.0f, L"", format);
+}
+static HRESULT DWriteSetWordWrapping(void *format, UINT32 wrapping) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(void *, UINT32);
+    return ((Fn)((DCompUnknown *)format)->lpVtbl[5])(format, wrapping);
+}
+static HRESULT D2DCreateSurfaceTarget(DCompUnknown *factory, IDXGISurface *surface,
+        const D2D1_RENDER_TARGET_PROPERTIES *props, ID2D1RenderTarget **target) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(ID2D1Factory *, IDXGISurface *, const D2D1_RENDER_TARGET_PROPERTIES *, ID2D1RenderTarget **);
+    return ((Fn)factory->lpVtbl[15])((ID2D1Factory *)factory, surface, props, target);
+}
+static HRESULT D2DCreateBrush(DCompUnknown *target, const D2D1_COLOR_F *color,
+        ID2D1SolidColorBrush **brush) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const D2D1_COLOR_F *, const void *, ID2D1SolidColorBrush **);
+    return ((Fn)target->lpVtbl[8])((ID2D1RenderTarget *)target, color, NULL, brush);
+}
+static void D2DSetTransform(DCompUnknown *target, const D2D1_MATRIX_3X2_F *transform) {
+    typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const D2D1_MATRIX_3X2_F *);
+    ((Fn)target->lpVtbl[30])((ID2D1RenderTarget *)target, transform);
+}
+static void D2DBeginDraw(DCompUnknown *target) {
+    typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *);
+    ((Fn)target->lpVtbl[48])((ID2D1RenderTarget *)target);
+}
+static void D2DClear(DCompUnknown *target, const D2D1_COLOR_F *color) {
+    typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const D2D1_COLOR_F *);
+    ((Fn)target->lpVtbl[47])((ID2D1RenderTarget *)target, color);
+}
+static void D2DDrawText(DCompUnknown *target, const WCHAR *text, UINT32 length,
+        void *format, const D2D1_RECT_F *rect, ID2D1Brush *brush) {
+    typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const WCHAR *, UINT32, void *, const D2D1_RECT_F *, ID2D1Brush *, UINT32, UINT32);
+    ((Fn)target->lpVtbl[27])((ID2D1RenderTarget *)target, text, length, format, rect, brush, 0, 0);
+}
+static HRESULT D2DEndDraw(DCompUnknown *target) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, UINT64 *, UINT64 *);
+    return ((Fn)target->lpVtbl[49])((ID2D1RenderTarget *)target, NULL, NULL);
+}
+
+static HRESULT DCompCreateTarget(DCompUnknown *device, HWND hwnd, BOOL topmost, DCompUnknown **target) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, HWND, BOOL, DCompUnknown **);
+    return ((Fn)device->lpVtbl[6])(device, hwnd, topmost, target);
+}
+static HRESULT DCompCreateVisual(DCompUnknown *device, DCompUnknown **visual) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, DCompUnknown **);
+    return ((Fn)device->lpVtbl[7])(device, visual);
+}
+static HRESULT DCompSetRoot(DCompUnknown *target, DCompUnknown *visual) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, DCompUnknown *);
+    return ((Fn)target->lpVtbl[3])(target, visual);
+}
+static HRESULT DCompAddVisual(DCompUnknown *visual, DCompUnknown *child) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, DCompUnknown *, BOOL, DCompUnknown *);
+    return ((Fn)visual->lpVtbl[16])(visual, child, TRUE, NULL);
+}
+static HRESULT DCompAddVisualAbove(DCompUnknown *visual, DCompUnknown *child, DCompUnknown *reference) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, DCompUnknown *, BOOL, DCompUnknown *);
+    return ((Fn)visual->lpVtbl[16])(visual, child, TRUE, reference);
+}
+static HRESULT DCompRemoveVisual(DCompUnknown *visual, DCompUnknown *child) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, DCompUnknown *);
+    return ((Fn)visual->lpVtbl[17])(visual, child);
+}
+static HRESULT DCompSetOffset(DCompUnknown *visual, float x, float y) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, float);
+    HRESULT hr = ((Fn)visual->lpVtbl[3])(visual, x);
+    if (SUCCEEDED(hr)) hr = ((Fn)visual->lpVtbl[5])(visual, y);
+    return hr;
+}
+static HRESULT DCompCreateSurface(DCompUnknown *device, UINT width, UINT height, DXGI_FORMAT format, DXGI_ALPHA_MODE alphaMode, DCompUnknown **surface) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, UINT, UINT, DXGI_FORMAT, DXGI_ALPHA_MODE, DCompUnknown **);
+    return ((Fn)device->lpVtbl[8])(device, width, height, format, alphaMode, surface);
+}
+static HRESULT DCompSurfaceBeginDraw(DCompUnknown *surface, REFIID iid, void **update, POINT *offset) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, const RECT *, REFIID, void **, POINT *);
+    return ((Fn)surface->lpVtbl[3])(surface, NULL, iid, update, offset);
+}
+static HRESULT DCompSurfaceEndDraw(DCompUnknown *surface) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *);
+    return ((Fn)surface->lpVtbl[4])(surface);
+}
+static HRESULT DCompCreateSurfaceFromHandle(DCompUnknown *device, HANDLE handle, IUnknown **surface) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, HANDLE, IUnknown **);
+    return ((Fn)device->lpVtbl[10])(device, handle, surface);
+}
+static HRESULT DCompSetContent(DCompUnknown *visual, IUnknown *content) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, IUnknown *);
+    return ((Fn)visual->lpVtbl[15])(visual, content);
+}
+static HRESULT DCompCommit(DCompUnknown *device) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *);
+    return ((Fn)device->lpVtbl[3])(device);
+}
+static void DCompRelease(DCompUnknown *object) {
+    typedef ULONG (STDMETHODCALLTYPE *Fn)(DCompUnknown *);
+    if (object) ((Fn)object->lpVtbl[2])(object);
+}
 
 #define APP_NAME L"MP4 极简播放器"
 #define MAX_FILES 2048
@@ -38,12 +151,19 @@ typedef struct NotifyObject {
 } NotifyObject;
 
 static HWND g_main, g_video, g_list, g_status, g_infoPanel;
+static WNDPROC g_videoOriginalProc;
 static HBRUSH g_infoBrush;
 static IMFMediaEngine *g_engine;
+static ID2D1Factory *g_d2dFactory;
+static IUnknown *g_writeFactory;
 static IMFMediaEngineNotify *g_notify;
 static IMFDXGIDeviceManager *g_dxgiManager;
 static ID3D11Device *g_d3dDevice;
 static ID3D11DeviceContext *g_d3dContext;
+static DCompUnknown *g_dcompDevice, *g_dcompTarget, *g_dcompRoot, *g_mediaVisual;
+static IUnknown *g_dcompSurface;
+static DCompUnknown *g_infoVisual, *g_infoSurface;
+static BOOL g_dcompReady, g_windowlessEnabled, g_visualPlaybackReady, g_playWhenVisualReady;
 static WCHAR g_files[MAX_FILES][MAX_PATH];
 static WCHAR g_playlistDir[MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
@@ -54,6 +174,8 @@ static WCHAR g_infoText[MAX_PATH + 320];
 static LONG_PTR g_windowStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.7;
+
+static HRESULT DrawInfoOverlay(void);
 
 static HRESULT STDMETHODCALLTYPE Notify_QueryInterface(IMFMediaEngineNotify *self, REFIID iid, void **out);
 static ULONG STDMETHODCALLTYPE Notify_AddRef(IMFMediaEngineNotify *self);
@@ -176,15 +298,21 @@ static void UpdateMediaInfo(void) {
     UINT64 videoBitrate = 0, audioBitrate = 0;
     BOOL hasVideo = FALSE, hasAudio = FALSE;
     if (g_current == (UINT)-1 || g_current >= g_fileCount || !g_engine) {
-        SetWindowTextW(g_infoPanel, L"当前没有正在播放的视频");
+        wcscpy_s(g_infoText, _countof(g_infoText), L"当前没有正在播放的视频");
+        if (g_infoPanel) SetWindowTextW(g_infoPanel, g_infoText);
+        if (g_dcompReady) DrawInfoOverlay();
         return;
     }
     if (IMFMediaEngine_GetReadyState(g_engine) < MF_MEDIA_ENGINE_READY_HAVE_METADATA) {
-        SetWindowTextW(g_infoPanel, L"正在读取媒体信息…");
+        wcscpy_s(g_infoText, _countof(g_infoText), L"正在读取媒体信息…");
+        if (g_infoPanel) SetWindowTextW(g_infoPanel, g_infoText);
+        if (g_dcompReady) DrawInfoOverlay();
         return;
     }
     if (FAILED(IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx))) {
-        SetWindowTextW(g_infoPanel, L"正在读取媒体信息…");
+        wcscpy_s(g_infoText, _countof(g_infoText), L"正在读取媒体信息…");
+        if (g_infoPanel) SetWindowTextW(g_infoPanel, g_infoText);
+        if (g_dcompReady) DrawInfoOverlay();
         return;
     }
     if (SUCCEEDED(IMFMediaEngineEx_GetNumberOfStreams(engineEx, &streamCount))) {
@@ -221,15 +349,22 @@ static void UpdateMediaInfo(void) {
             L"文件：%s\r\n视频：%s · %s\r\n音频：%s · %s",
             PathFindFileNameW(g_files[g_current]), videoCodec, videoRate, audioCodec, audioRate);
     }
-    SetWindowTextW(g_infoPanel, g_infoText);
-    if (g_infoVisible) SetWindowPos(g_infoPanel, HWND_TOP, 0, 0, 0, 0,
+    if (g_infoPanel) SetWindowTextW(g_infoPanel, g_infoText);
+    if (g_dcompReady) DrawInfoOverlay();
+    else if (g_infoVisible && g_infoPanel) SetWindowPos(g_infoPanel, HWND_TOP, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static void ToggleMediaInfo(void) {
     g_infoVisible = !g_infoVisible;
     if (g_infoVisible) UpdateMediaInfo();
-    if (g_infoPanel) {
+    if (g_dcompReady && g_infoVisual) {
+        HRESULT hr;
+        if (g_infoVisible) hr = DCompAddVisualAbove(g_dcompRoot, g_infoVisual, g_mediaVisual);
+        else hr = DCompRemoveVisual(g_dcompRoot, g_infoVisual);
+        if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+        if (FAILED(hr)) SetStatus(L"无法切换媒体信息图层");
+    } else if (g_infoPanel) {
         ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
         if (g_infoVisible) SetWindowPos(g_infoPanel, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -276,9 +411,12 @@ static void LayoutChildren(void) {
         }
         MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
     }
-    if (g_infoPanel) {
+    if (g_dcompReady && g_infoVisual) {
+        DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
+        DCompCommit(g_dcompDevice);
+    } else if (g_infoPanel) {
         SetWindowPos(g_infoPanel, HWND_TOP,
-            g_fullscreen ? 28 : left + 24, 28, 580, 132, SWP_NOACTIVATE);
+            g_fullscreen ? 28 : 24, 28, 580, 132, SWP_NOACTIVATE);
         ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
     }
 }
@@ -374,6 +512,35 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
         }
     }
 
+    if (g_d3dDevice) {
+        IDXGIDevice *dxgiDevice = NULL;
+        hr = ID3D11Device_QueryInterface(g_d3dDevice, &IID_IDXGIDeviceLocal, (void **)&dxgiDevice);
+        if (SUCCEEDED(hr)) hr = DCompositionCreateDevice(dxgiDevice, &IID_IDCompositionDeviceLocal, (void **)&g_dcompDevice);
+        if (dxgiDevice) IDXGIDevice_Release(dxgiDevice);
+        if (SUCCEEDED(hr)) hr = DCompCreateTarget(g_dcompDevice, playbackHwnd, FALSE, &g_dcompTarget);
+        if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_dcompRoot);
+        if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_mediaVisual);
+        if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_infoVisual);
+        if (SUCCEEDED(hr)) hr = DCompCreateSurface(g_dcompDevice, 580, 132,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &g_infoSurface);
+        if (SUCCEEDED(hr)) hr = DCompSetContent(g_infoVisual, (IUnknown *)g_infoSurface);
+        if (SUCCEEDED(hr)) hr = DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
+        if (SUCCEEDED(hr)) hr = DCompAddVisual(g_dcompRoot, g_mediaVisual);
+        if (SUCCEEDED(hr)) hr = DrawInfoOverlay();
+        if (SUCCEEDED(hr)) hr = DCompSetRoot(g_dcompTarget, g_dcompRoot);
+        if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+        if (SUCCEEDED(hr)) g_dcompReady = TRUE;
+        else {
+            if (g_dcompTarget) DCompSetRoot(g_dcompTarget, NULL);
+            DCompRelease(g_infoSurface); g_infoSurface = NULL;
+            DCompRelease(g_infoVisual); g_infoVisual = NULL;
+            DCompRelease(g_mediaVisual); g_mediaVisual = NULL;
+            DCompRelease(g_dcompRoot); g_dcompRoot = NULL;
+            DCompRelease(g_dcompTarget); g_dcompTarget = NULL;
+            DCompRelease(g_dcompDevice); g_dcompDevice = NULL;
+        }
+    }
+
     notify = (NotifyObject *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*notify));
     if (!notify) return E_OUTOFMEMORY;
     notify->iface.lpVtbl = &g_notifyVtbl;
@@ -383,13 +550,109 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
 
     hr = MFCreateAttributes(&attrs, 4);
     if (SUCCEEDED(hr)) hr = IMFAttributes_SetUnknown(attrs, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)g_notify);
-    if (SUCCEEDED(hr)) hr = IMFAttributes_SetUINT64(attrs, &MF_MEDIA_ENGINE_PLAYBACK_HWND, (UINT64)(UINT_PTR)playbackHwnd);
+    if (SUCCEEDED(hr) && !g_dcompReady) hr = IMFAttributes_SetUINT64(attrs, &MF_MEDIA_ENGINE_PLAYBACK_HWND, (UINT64)(UINT_PTR)playbackHwnd);
     if (SUCCEEDED(hr) && g_dxgiManager) hr = IMFAttributes_SetUnknown(attrs, &MF_MEDIA_ENGINE_DXGI_MANAGER, (IUnknown *)g_dxgiManager);
     if (SUCCEEDED(hr)) hr = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER,
         &IID_IMFMediaEngineClassFactory, (void **)&factory);
     if (SUCCEEDED(hr)) hr = IMFMediaEngineClassFactory_CreateInstance(factory, 0, attrs, &g_engine);
-    if (attrs) IMFAttributes_Release(attrs);
+    if (attrs) { IMFAttributes_Release(attrs); attrs = NULL; }
     if (factory) IMFMediaEngineClassFactory_Release(factory);
+    return hr;
+}
+
+static HRESULT UpdateDCompVideoSurface(void) {
+    IMFMediaEngineEx *engineEx = NULL;
+    IUnknown *surface = NULL;
+    HANDLE swapchain = NULL;
+    RECT dest;
+    HRESULT hr;
+    if (!g_dcompReady || !g_engine) return E_UNEXPECTED;
+    hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
+    if (SUCCEEDED(hr) && !g_windowlessEnabled) {
+        hr = IMFMediaEngineEx_EnableWindowlessSwapchainMode(engineEx, TRUE);
+        if (SUCCEEDED(hr)) g_windowlessEnabled = TRUE;
+    }
+    if (SUCCEEDED(hr)) {
+        GetClientRect(g_video, &dest);
+        if (dest.right <= 0) dest.right = 640;
+        if (dest.bottom <= 0) dest.bottom = 480;
+        hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &dest, NULL);
+    }
+    if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_GetVideoSwapchainHandle(engineEx, &swapchain);
+    if (SUCCEEDED(hr) && swapchain) hr = DCompCreateSurfaceFromHandle(g_dcompDevice, swapchain, &surface);
+    else if (SUCCEEDED(hr)) hr = E_HANDLE;
+    if (SUCCEEDED(hr)) hr = DCompSetContent(g_mediaVisual, surface);
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+    if (SUCCEEDED(hr)) {
+        if (g_dcompSurface) IUnknown_Release(g_dcompSurface);
+        g_dcompSurface = surface;
+        surface = NULL;
+        g_visualPlaybackReady = TRUE;
+    }
+    if (surface) IUnknown_Release(surface);
+    if (engineEx) IMFMediaEngineEx_Release(engineEx);
+    return hr;
+}
+
+static HRESULT DrawInfoOverlay(void) {
+    IDXGISurface *surface = NULL;
+    ID2D1RenderTarget *target = NULL;
+    ID2D1SolidColorBrush *shadowBrush = NULL, *textBrush = NULL;
+    void *textFormat = NULL;
+    POINT offset;
+    D2D1_RENDER_TARGET_PROPERTIES props = { 0 };
+    D2D1_MATRIX_3X2_F transform = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    D2D1_COLOR_F clearColor = { 0.0f, 0.0f, 0.0f, 0.0f };
+    D2D1_COLOR_F shadowColor = { 0.0f, 0.0f, 0.0f, 0.78f };
+    D2D1_COLOR_F textColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+    D2D1_RECT_F shadowRect = { 15.5f, 13.5f, 567.5f, 125.5f };
+    D2D1_RECT_F textRect = { 14.0f, 12.0f, 566.0f, 124.0f };
+    D2D1_FACTORY_OPTIONS factoryOptions = { 0 };
+    HRESULT hr, endHr = S_OK;
+    BOOL drawingStarted = FALSE;
+    if (!g_infoSurface || !g_dcompDevice) return E_UNEXPECTED;
+    hr = DCompSurfaceBeginDraw(g_infoSurface, &IID_IDXGISurfaceLocal, (void **)&surface, &offset);
+    if (SUCCEEDED(hr)) drawingStarted = TRUE;
+    if (SUCCEEDED(hr) && !g_d2dFactory)
+        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            &IID_ID2D1Factory, &factoryOptions, (void **)&g_d2dFactory);
+    if (SUCCEEDED(hr) && !g_writeFactory)
+        hr = DWriteCreateFactory(0, &IID_IDWriteFactoryLocal, &g_writeFactory);
+    props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+    props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    props.dpiX = 96.0f;
+    props.dpiY = 96.0f;
+    if (SUCCEEDED(hr)) hr = D2DCreateSurfaceTarget(
+        (DCompUnknown *)g_d2dFactory, surface, &props, &target);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush(
+        (DCompUnknown *)target, &shadowColor, &shadowBrush);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush(
+        (DCompUnknown *)target, &textColor, &textBrush);
+    if (SUCCEEDED(hr)) hr = DWriteCreateTextFormat(g_writeFactory, L"Segoe UI", &textFormat);
+    if (SUCCEEDED(hr)) hr = DWriteSetWordWrapping(textFormat, 0);
+    if (SUCCEEDED(hr)) {
+        transform.dx = (FLOAT)offset.x;
+        transform.dy = (FLOAT)offset.y;
+        D2DSetTransform((DCompUnknown *)target, &transform);
+        D2DBeginDraw((DCompUnknown *)target);
+        D2DClear((DCompUnknown *)target, &clearColor);
+        D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
+            textFormat, &shadowRect, (ID2D1Brush *)shadowBrush);
+        D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
+            textFormat, &textRect, (ID2D1Brush *)textBrush);
+        hr = D2DEndDraw((DCompUnknown *)target);
+    }
+    if (textFormat) DCompRelease((DCompUnknown *)textFormat);
+    if (textBrush) DCompRelease((DCompUnknown *)textBrush);
+    if (shadowBrush) DCompRelease((DCompUnknown *)shadowBrush);
+    if (target) DCompRelease((DCompUnknown *)target);
+    if (surface) IDXGISurface_Release(surface);
+    if (drawingStarted) {
+        endHr = DCompSurfaceEndDraw(g_infoSurface);
+        if (SUCCEEDED(hr)) hr = endHr;
+    }
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
     return hr;
 }
 
@@ -407,7 +670,10 @@ static void PlayAt(UINT index) {
         return;
     }
     hr = IMFMediaEngine_SetSource(g_engine, uri);
-    if (SUCCEEDED(hr)) hr = IMFMediaEngine_Play(g_engine);
+    if (SUCCEEDED(hr) && g_dcompReady) {
+        g_playWhenVisualReady = TRUE;
+        g_visualPlaybackReady = FALSE;
+    } else if (SUCCEEDED(hr)) hr = IMFMediaEngine_Play(g_engine);
     if (FAILED(hr)) {
         SetStatus(L"播放失败：请检查文件编码或系统解码器");
         return;
@@ -499,6 +765,15 @@ static void AdjustVolume(int delta) {
     SetStatus(msg);
 }
 
+static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_CTLCOLORSTATIC && (HWND)lParam == g_infoPanel) {
+        SetTextColor((HDC)wParam, RGB(245, 245, 245));
+        SetBkColor((HDC)wParam, RGB(18, 18, 18));
+        return (LRESULT)g_infoBrush;
+    }
+    return CallWindowProcW(g_videoOriginalProc, hwnd, message, wParam, lParam);
+}
+
 static void DeleteSelectedVideo(void) {
     LRESULT selection = g_list ? SendMessageW(g_list, LB_GETCURSEL, 0, 0) : LB_ERR;
     UINT target = selection != LB_ERR ? (UINT)selection : g_current;
@@ -539,26 +814,17 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_main = hwnd;
         g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)100, GetModuleHandleW(NULL), NULL);
+        if (g_video) g_videoOriginalProc = (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoWindowProc);
         g_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
             WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
             10, 36, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
             10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
-        g_infoPanel = CreateWindowExW(0, L"STATIC", L"",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            28, 28, 580, 132, hwnd, (HMENU)103, GetModuleHandleW(NULL), NULL);
-        g_infoBrush = CreateSolidBrush(RGB(18, 18, 18));
         RefreshPlaylist(NULL);
         return 0;
-    case WM_CTLCOLORSTATIC:
-        if ((HWND)lParam == g_infoPanel) {
-            SetTextColor((HDC)wParam, RGB(245, 245, 245));
-            SetBkColor((HDC)wParam, RGB(18, 18, 18));
-            return (LRESULT)g_infoBrush;
-        }
-        break;
     case WM_SIZE:
         LayoutChildren();
+        if (g_dcompReady && g_windowlessEnabled) UpdateDCompVideoSurface();
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lParam;
@@ -581,7 +847,20 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     case WM_APP_MEDIA_EVENT:
         if (wParam == MF_MEDIA_ENGINE_EVENT_ENDED) { KillTimer(hwnd, TIMER_PREVIEW); NextVideo(); }
         else if (wParam == MF_MEDIA_ENGINE_EVENT_ERROR) SetStatus(L"视频解码失败或格式不受支持");
-        else if (g_infoVisible && (wParam == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA || wParam == MF_MEDIA_ENGINE_EVENT_LOADEDDATA)) UpdateMediaInfo();
+        else if (wParam == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) {
+            if (g_dcompReady) {
+                HRESULT videoHr = UpdateDCompVideoSurface();
+                if (FAILED(videoHr)) {
+                    WCHAR errorText[96];
+                    _snwprintf_s(errorText, _countof(errorText), _TRUNCATE, L"视频合成初始化失败：0x%08lX", (unsigned long)videoHr);
+                    SetStatus(errorText);
+                } else if (g_playWhenVisualReady) {
+                    g_playWhenVisualReady = FALSE;
+                    if (FAILED(IMFMediaEngine_Play(g_engine))) SetStatus(L"视频开始播放失败");
+                }
+            }
+            if (g_infoVisible) UpdateMediaInfo();
+        } else if (g_infoVisible && wParam == MF_MEDIA_ENGINE_EVENT_LOADEDDATA) UpdateMediaInfo();
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_PREVIEW);
@@ -591,6 +870,16 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             IMFMediaEngine_Release(g_engine);
             g_engine = NULL;
         }
+        if (g_dcompTarget) DCompSetRoot(g_dcompTarget, NULL);
+        if (g_dcompSurface) { IUnknown_Release(g_dcompSurface); g_dcompSurface = NULL; }
+        DCompRelease(g_infoSurface);
+        DCompRelease(g_infoVisual);
+        DCompRelease(g_mediaVisual);
+        DCompRelease(g_dcompRoot);
+        DCompRelease(g_dcompTarget);
+        DCompRelease(g_dcompDevice);
+        DCompRelease((DCompUnknown *)g_d2dFactory); g_d2dFactory = NULL;
+        DCompRelease((DCompUnknown *)g_writeFactory); g_writeFactory = NULL;
         if (g_notify) { IMFMediaEngineNotify_Release(g_notify); g_notify = NULL; }
         if (g_dxgiManager) IMFDXGIDeviceManager_Release(g_dxgiManager);
         if (g_d3dContext) ID3D11DeviceContext_Release(g_d3dContext);
@@ -632,9 +921,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     UpdateWindow(hwnd);
     hr = CreateMediaEngine(g_video);
     if (FAILED(hr)) {
-        MessageBoxW(hwnd, L"无法初始化 Media Foundation / D3D11 硬件播放。", APP_NAME, MB_ICONERROR | MB_OK);
+        WCHAR errorText[192];
+        _snwprintf_s(errorText, _countof(errorText), _TRUNCATE,
+            L"无法初始化 Media Foundation / D3D11 硬件播放。\r\nHRESULT：0x%08lX\r\nDirectComposition：%s",
+            (unsigned long)hr, g_dcompReady ? L"已启用" : L"不可用（使用 HWND 回退）");
+        MessageBoxW(hwnd, errorText, APP_NAME, MB_ICONERROR | MB_OK);
         DestroyWindow(hwnd);
         return 5;
+    }
+    if (!g_dcompReady) {
+        g_infoPanel = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | SS_LEFT | SS_NOPREFIX,
+            28, 28, 580, 132, g_video, (HMENU)103, GetModuleHandleW(NULL), NULL);
+        g_infoBrush = CreateSolidBrush(RGB(18, 18, 18));
     }
     if (g_fileCount) {
         PlayAt(0);
