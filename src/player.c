@@ -138,7 +138,7 @@ static void DCompRelease(DCompUnknown *object) {
     if (object) ((Fn)object->lpVtbl[2])(object);
 }
 
-#define APP_NAME L"MP4 极简播放器"
+#define APP_NAME L"FastVideoPlayer"
 #define MAX_FILES 2048
 #define TIMER_PREVIEW 1
 #define TIMER_SMOKE 2
