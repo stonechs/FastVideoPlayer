@@ -1,0 +1,444 @@
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <windowsx.h>
+#include <shlwapi.h>
+#include <mfapi.h>
+#include <mfmediaengine.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <stdio.h>
+#include <wchar.h>
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mf.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+
+#define APP_NAME L"MP4 极简播放器"
+#define MAX_FILES 2048
+#define TIMER_PREVIEW 1
+#define PREVIEW_SECONDS 10
+#define SEEK_SECONDS 10.0
+#define WM_APP_MEDIA_EVENT (WM_APP + 1)
+
+typedef struct NotifyObject {
+    IMFMediaEngineNotify iface;
+    LONG refs;
+    HWND hwnd;
+} NotifyObject;
+
+static HWND g_main, g_video, g_list, g_status;
+static IMFMediaEngine *g_engine;
+static IMFMediaEngineNotify *g_notify;
+static IMFDXGIDeviceManager *g_dxgiManager;
+static ID3D11Device *g_d3dDevice;
+static ID3D11DeviceContext *g_d3dContext;
+static WCHAR g_files[MAX_FILES][MAX_PATH];
+static UINT g_fileCount, g_current = (UINT)-1;
+static BOOL g_fullscreen = FALSE, g_muted = FALSE;
+static LONG_PTR g_windowStyle;
+static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
+static double g_volume = 0.7;
+
+static HRESULT STDMETHODCALLTYPE Notify_QueryInterface(IMFMediaEngineNotify *self, REFIID iid, void **out);
+static ULONG STDMETHODCALLTYPE Notify_AddRef(IMFMediaEngineNotify *self);
+static ULONG STDMETHODCALLTYPE Notify_Release(IMFMediaEngineNotify *self);
+static HRESULT STDMETHODCALLTYPE Notify_Event(IMFMediaEngineNotify *self, DWORD event, DWORD_PTR param1, DWORD param2);
+
+static IMFMediaEngineNotifyVtbl g_notifyVtbl = {
+    Notify_QueryInterface, Notify_AddRef, Notify_Release, Notify_Event
+};
+
+static NotifyObject *NotifyFromInterface(IMFMediaEngineNotify *iface) {
+    return (NotifyObject *)iface;
+}
+
+static HRESULT STDMETHODCALLTYPE Notify_QueryInterface(IMFMediaEngineNotify *self, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaEngineNotify)) {
+        *out = self;
+        Notify_AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE Notify_AddRef(IMFMediaEngineNotify *self) {
+    return (ULONG)InterlockedIncrement(&NotifyFromInterface(self)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE Notify_Release(IMFMediaEngineNotify *self) {
+    LONG refs = InterlockedDecrement(&NotifyFromInterface(self)->refs);
+    if (!refs) HeapFree(GetProcessHeap(), 0, self);
+    return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE Notify_Event(IMFMediaEngineNotify *self, DWORD event, DWORD_PTR param1, DWORD param2) {
+    NotifyObject *notify = NotifyFromInterface(self);
+    (void)param1; (void)param2;
+    if (notify->hwnd && !PostMessageW(notify->hwnd, WM_APP_MEDIA_EVENT, event, 0)) return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
+}
+
+static void SetStatus(const WCHAR *message) {
+    if (g_status) SetWindowTextW(g_status, message ? message : L"");
+}
+
+static void LayoutChildren(void) {
+    RECT rc;
+    int width, height, left = 300;
+    if (!g_main || !g_video) return;
+    GetClientRect(g_main, &rc);
+    width = rc.right - rc.left;
+    height = rc.bottom - rc.top;
+    if (g_fullscreen) {
+        if (g_list) ShowWindow(g_list, SW_HIDE);
+        if (g_status) ShowWindow(g_status, SW_HIDE);
+        MoveWindow(g_video, 0, 0, width, height, TRUE);
+    } else {
+        if (g_list) {
+            MoveWindow(g_list, 10, 36, left - 20, height - 78, TRUE);
+            ShowWindow(g_list, SW_SHOW);
+        }
+        if (g_status) {
+            MoveWindow(g_status, 10, height - 32, left - 20, 24, TRUE);
+            ShowWindow(g_status, SW_SHOW);
+        }
+        MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
+    }
+}
+
+static void ToggleFullscreen(void) {
+    MONITORINFO mi;
+    if (!g_main) return;
+    if (!g_fullscreen) {
+        g_placement.length = sizeof(g_placement);
+        GetWindowPlacement(g_main, &g_placement);
+        g_windowStyle = GetWindowLongPtrW(g_main, GWL_STYLE);
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongPtrW(g_main, GWL_STYLE, g_windowStyle & ~(LONG_PTR)WS_OVERLAPPEDWINDOW);
+        SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        g_fullscreen = TRUE;
+    } else {
+        SetWindowLongPtrW(g_main, GWL_STYLE, g_windowStyle ? g_windowStyle : (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        SetWindowPlacement(g_main, &g_placement);
+        SetWindowPos(g_main, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        g_fullscreen = FALSE;
+    }
+    LayoutChildren();
+}
+
+static void RefreshPlaylist(void) {
+    WIN32_FIND_DATAW fd;
+    HANDLE find;
+    WCHAR cwd[MAX_PATH], pattern[MAX_PATH];
+    g_fileCount = 0;
+    if (g_list) SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*.mp4", cwd);
+    find = FindFirstFileW(pattern, &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && g_fileCount < MAX_FILES) {
+                _snwprintf_s(g_files[g_fileCount], MAX_PATH, _TRUNCATE, L"%s\\%s", cwd, fd.cFileName);
+                ++g_fileCount;
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    for (UINT i = 0; i < g_fileCount; ++i) {
+        for (UINT j = i + 1; j < g_fileCount; ++j) {
+            if (_wcsicmp(g_files[i], g_files[j]) > 0) {
+                WCHAR temp[MAX_PATH];
+                wcscpy_s(temp, MAX_PATH, g_files[i]);
+                wcscpy_s(g_files[i], MAX_PATH, g_files[j]);
+                wcscpy_s(g_files[j], MAX_PATH, temp);
+            }
+        }
+    }
+    if (g_list) {
+        for (UINT i = 0; i < g_fileCount; ++i)
+            SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)PathFindFileNameW(g_files[i]));
+    }
+    if (g_fileCount == 0) {
+        SetStatus(L"当前工作目录没有 MP4 文件");
+    } else {
+        WCHAR msg[128];
+        _snwprintf_s(msg, 128, _TRUNCATE, L"%u 个视频 · %s", g_fileCount, cwd);
+        SetStatus(msg);
+    }
+}
+
+static HRESULT CreateMediaEngine(HWND playbackHwnd) {
+    IMFMediaEngineClassFactory *factory = NULL;
+    IMFAttributes *attrs = NULL;
+    NotifyObject *notify = NULL;
+    D3D_FEATURE_LEVEL level;
+    HRESULT hr;
+    UINT resetToken = 0;
+
+    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        NULL, 0, D3D11_SDK_VERSION, &g_d3dDevice, &level, &g_d3dContext);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION,
+            &g_d3dDevice, &level, &g_d3dContext);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFCreateDXGIDeviceManager(&resetToken, &g_dxgiManager);
+        if (SUCCEEDED(hr)) hr = IMFDXGIDeviceManager_ResetDevice(g_dxgiManager, (IUnknown *)g_d3dDevice, resetToken);
+        if (FAILED(hr)) {
+            if (g_dxgiManager) { IMFDXGIDeviceManager_Release(g_dxgiManager); g_dxgiManager = NULL; }
+            if (g_d3dContext) { ID3D11DeviceContext_Release(g_d3dContext); g_d3dContext = NULL; }
+            if (g_d3dDevice) { ID3D11Device_Release(g_d3dDevice); g_d3dDevice = NULL; }
+        }
+    }
+
+    notify = (NotifyObject *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*notify));
+    if (!notify) return E_OUTOFMEMORY;
+    notify->iface.lpVtbl = &g_notifyVtbl;
+    notify->refs = 1;
+    notify->hwnd = g_main;
+    g_notify = &notify->iface;
+
+    hr = MFCreateAttributes(&attrs, 4);
+    if (SUCCEEDED(hr)) hr = IMFAttributes_SetUnknown(attrs, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)g_notify);
+    if (SUCCEEDED(hr)) hr = IMFAttributes_SetUINT64(attrs, &MF_MEDIA_ENGINE_PLAYBACK_HWND, (UINT64)(UINT_PTR)playbackHwnd);
+    if (SUCCEEDED(hr) && g_dxgiManager) hr = IMFAttributes_SetUnknown(attrs, &MF_MEDIA_ENGINE_DXGI_MANAGER, (IUnknown *)g_dxgiManager);
+    if (SUCCEEDED(hr)) hr = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER,
+        &IID_IMFMediaEngineClassFactory, (void **)&factory);
+    if (SUCCEEDED(hr)) hr = IMFMediaEngineClassFactory_CreateInstance(factory, 0, attrs, &g_engine);
+    if (attrs) IMFAttributes_Release(attrs);
+    if (factory) IMFMediaEngineClassFactory_Release(factory);
+    return hr;
+}
+
+static void PlayAt(UINT index) {
+    WCHAR uri[MAX_PATH * 3];
+    DWORD uriChars = (DWORD)_countof(uri);
+    HRESULT hr;
+    if (!g_engine || index >= g_fileCount) return;
+    KillTimer(g_main, TIMER_PREVIEW);
+    if (g_current != (UINT)-1) IMFMediaEngine_Pause(g_engine);
+    g_current = index;
+    if (g_list) SendMessageW(g_list, LB_SETCURSEL, index, 0);
+    if (FAILED(UrlCreateFromPathW(g_files[index], uri, &uriChars, 0))) {
+        SetStatus(L"无法打开此文件路径");
+        return;
+    }
+    hr = IMFMediaEngine_SetSource(g_engine, uri);
+    if (SUCCEEDED(hr)) hr = IMFMediaEngine_Play(g_engine);
+    if (FAILED(hr)) {
+        SetStatus(L"播放失败：请检查文件编码或系统解码器");
+        return;
+    }
+    IMFMediaEngine_SetVolume(g_engine, g_muted ? 0.0 : g_volume);
+    SetTimer(g_main, TIMER_PREVIEW, PREVIEW_SECONDS * 1000, NULL);
+    {
+        WCHAR msg[MAX_PATH + 80];
+        _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"试播 10 秒 · %s", PathFindFileNameW(g_files[index]));
+        SetStatus(msg);
+    }
+}
+
+static void NextVideo(void) {
+    if (!g_fileCount) return;
+    PlayAt(g_current == (UINT)-1 ? 0 : (g_current + 1) % g_fileCount);
+}
+
+static void PreviousVideo(void) {
+    if (!g_fileCount) return;
+    PlayAt(g_current == (UINT)-1 || g_current == 0 ? g_fileCount - 1 : g_current - 1);
+}
+
+static void SeekBy(double delta) {
+    double now, duration;
+    if (!g_engine) return;
+    now = IMFMediaEngine_GetCurrentTime(g_engine);
+    duration = IMFMediaEngine_GetDuration(g_engine);
+    if (now < 0) now = 0;
+    now += delta;
+    if (duration > 0 && now > duration) now = duration;
+    if (now < 0) now = 0;
+    IMFMediaEngine_SetCurrentTime(g_engine, now);
+    SetTimer(g_main, TIMER_PREVIEW, PREVIEW_SECONDS * 1000, NULL);
+}
+
+static void AdjustVolume(int delta) {
+    WCHAR msg[64];
+    g_volume += delta / 100.0;
+    if (g_volume < 0.0) g_volume = 0.0;
+    if (g_volume > 1.0) g_volume = 1.0;
+    g_muted = FALSE;
+    if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
+    _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"音量 %d%%", (int)(g_volume * 100.0 + 0.5));
+    SetStatus(msg);
+}
+
+static void DeleteSelectedVideo(void) {
+    LRESULT selection = g_list ? SendMessageW(g_list, LB_GETCURSEL, 0, 0) : LB_ERR;
+    UINT target = selection != LB_ERR ? (UINT)selection : g_current;
+    WCHAR path[MAX_PATH], name[MAX_PATH];
+    BOOL wasCurrent;
+    if (target >= g_fileCount) return;
+    wcscpy_s(path, MAX_PATH, g_files[target]);
+    wcscpy_s(name, MAX_PATH, PathFindFileNameW(path));
+    wasCurrent = target == g_current;
+    if (wasCurrent && g_engine) {
+        KillTimer(g_main, TIMER_PREVIEW);
+        IMFMediaEngine_Pause(g_engine);
+        IMFMediaEngine_SetSource(g_engine, L"");
+    }
+    if (!DeleteFileW(path)) {
+        SetStatus(L"删除失败：文件可能正被其他程序占用");
+        return;
+    }
+    if (wasCurrent) g_current = (UINT)-1;
+    else if (target < g_current) --g_current;
+    RefreshPlaylist();
+    if (wasCurrent && g_fileCount) {
+        UINT next = target < g_fileCount ? target : g_fileCount - 1;
+        PlayAt(next);
+    } else {
+        SetStatus(L"视频已删除；当前目录已没有 MP4 文件");
+    }
+    if (!wasCurrent && g_fileCount) {
+        WCHAR msg[MAX_PATH + 32];
+        _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"已删除：%s", name);
+        SetStatus(msg);
+    }
+}
+
+static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE:
+        g_main = hwnd;
+        g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
+            0, 0, 1, 1, hwnd, (HMENU)100, GetModuleHandleW(NULL), NULL);
+        g_list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
+            WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
+            10, 36, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
+        g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
+            10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
+        RefreshPlaylist();
+        return 0;
+    case WM_SIZE:
+        LayoutChildren();
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+        mmi->ptMinTrackSize.x = 640;
+        mmi->ptMinTrackSize.y = 360;
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == 101 && HIWORD(wParam) == LBN_DBLCLK) {
+            LRESULT sel = SendMessageW(g_list, LB_GETCURSEL, 0, 0);
+            if (sel != LB_ERR) PlayAt((UINT)sel);
+        }
+        return 0;
+    case WM_TIMER:
+        if (wParam == TIMER_PREVIEW) {
+            KillTimer(hwnd, TIMER_PREVIEW);
+            NextVideo();
+        }
+        return 0;
+    case WM_APP_MEDIA_EVENT:
+        if (wParam == MF_MEDIA_ENGINE_EVENT_ENDED) { KillTimer(hwnd, TIMER_PREVIEW); NextVideo(); }
+        else if (wParam == MF_MEDIA_ENGINE_EVENT_ERROR) SetStatus(L"视频解码失败或格式不受支持");
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, TIMER_PREVIEW);
+        if (g_engine) {
+            IMFMediaEngine_Shutdown(g_engine);
+            IMFMediaEngine_Release(g_engine);
+            g_engine = NULL;
+        }
+        if (g_notify) { IMFMediaEngineNotify_Release(g_notify); g_notify = NULL; }
+        if (g_dxgiManager) IMFDXGIDeviceManager_Release(g_dxgiManager);
+        if (g_d3dContext) ID3D11DeviceContext_Release(g_d3dContext);
+        if (g_d3dDevice) ID3D11Device_Release(g_d3dDevice);
+        MFShutdown();
+        CoUninitialize();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, int showCommand) {
+    WNDCLASSEXW wc = { 0 };
+    HWND hwnd;
+    MSG msg;
+    HRESULT hr;
+    (void)previous; (void)commandLine; (void)showCommand;
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) return 1;
+    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    if (FAILED(hr)) { CoUninitialize(); return 2; }
+
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = L"MinimalMp4PlayerWindow";
+    if (!RegisterClassExW(&wc)) { MFShutdown(); CoUninitialize(); return 3; }
+
+    hwnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1000, 650, NULL, NULL, instance, NULL);
+    if (!hwnd) { MFShutdown(); CoUninitialize(); return 4; }
+    ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+    UpdateWindow(hwnd);
+    hr = CreateMediaEngine(g_video);
+    if (FAILED(hr)) {
+        MessageBoxW(hwnd, L"无法初始化 Media Foundation / D3D11 硬件播放。", APP_NAME, MB_ICONERROR | MB_OK);
+        DestroyWindow(hwnd);
+        return 5;
+    }
+    if (g_fileCount) {
+        PlayAt(0);
+        ToggleFullscreen();
+    } else {
+        SetStatus(L"工作目录中放入 MP4 文件后重新启动播放器");
+    }
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+            (msg.hwnd == g_main || IsChild(g_main, msg.hwnd))) {
+            switch (msg.wParam) {
+            case 'F':
+            case VK_RETURN: ToggleFullscreen(); continue;
+            case VK_LEFT: SeekBy(-SEEK_SECONDS); continue;
+            case VK_RIGHT: SeekBy(SEEK_SECONDS); continue;
+            case VK_UP: AdjustVolume(5); continue;
+            case VK_DOWN: AdjustVolume(-5); continue;
+            case VK_DELETE:
+                if (GetKeyState(VK_SHIFT) & 0x8000) DeleteSelectedVideo();
+                continue;
+            case VK_OEM_4: PreviousVideo(); continue;
+            case VK_OEM_6: NextVideo(); continue;
+            }
+        }
+        if (msg.message == WM_CHAR && (msg.hwnd == g_main || IsChild(g_main, msg.hwnd))) {
+            if (msg.wParam == L'[') { PreviousVideo(); continue; }
+            if (msg.wParam == L']') { NextVideo(); continue; }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return (int)msg.wParam;
+}
