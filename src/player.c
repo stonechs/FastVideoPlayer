@@ -5,17 +5,20 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shlwapi.h>
+#include <commdlg.h>
 #include <mfapi.h>
 #include <mfmediaengine.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wchar.h>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "ole32.lib")
@@ -41,9 +44,10 @@ static IMFDXGIDeviceManager *g_dxgiManager;
 static ID3D11Device *g_d3dDevice;
 static ID3D11DeviceContext *g_d3dContext;
 static WCHAR g_files[MAX_FILES][MAX_PATH];
+static WCHAR g_playlistDir[MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
-static BOOL g_fullscreen = FALSE, g_muted = FALSE;
+static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static LONG_PTR g_windowStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.7;
@@ -158,19 +162,20 @@ static void ToggleFullscreen(void) {
     LayoutChildren();
 }
 
-static void RefreshPlaylist(void) {
+static void RefreshPlaylist(const WCHAR *directory) {
     WIN32_FIND_DATAW fd;
     HANDLE find;
-    WCHAR cwd[MAX_PATH], pattern[MAX_PATH];
+    WCHAR pattern[MAX_PATH];
     g_fileCount = 0;
     if (g_list) SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
-    GetCurrentDirectoryW(MAX_PATH, cwd);
-    _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*.mp4", cwd);
+    if (directory && directory[0]) wcscpy_s(g_playlistDir, MAX_PATH, directory);
+    else GetCurrentDirectoryW(MAX_PATH, g_playlistDir);
+    _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*.mp4", g_playlistDir);
     find = FindFirstFileW(pattern, &fd);
     if (find != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && g_fileCount < MAX_FILES) {
-                _snwprintf_s(g_files[g_fileCount], MAX_PATH, _TRUNCATE, L"%s\\%s", cwd, fd.cFileName);
+                _snwprintf_s(g_files[g_fileCount], MAX_PATH, _TRUNCATE, L"%s\\%s", g_playlistDir, fd.cFileName);
                 ++g_fileCount;
             }
         } while (FindNextFileW(find, &fd));
@@ -191,10 +196,10 @@ static void RefreshPlaylist(void) {
             SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)PathFindFileNameW(g_files[i]));
     }
     if (g_fileCount == 0) {
-        SetStatus(L"当前工作目录没有 MP4 文件");
+        SetStatus(L"此目录没有 MP4 文件");
     } else {
         WCHAR msg[128];
-        _snwprintf_s(msg, 128, _TRUNCATE, L"%u 个视频 · %s", g_fileCount, cwd);
+        _snwprintf_s(msg, 128, _TRUNCATE, L"%u 个视频 · %s", g_fileCount, g_playlistDir);
         SetStatus(msg);
     }
 }
@@ -268,16 +273,58 @@ static void PlayAt(UINT index) {
     {
         WCHAR msg[MAX_PATH + 80];
         if (g_previewSeconds > 0)
-            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%u 秒试播 · %s", g_previewSeconds, PathFindFileNameW(g_files[index]));
+            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s%u 秒试播 · %s", g_randomMode ? L"随机 · " : L"", g_previewSeconds, PathFindFileNameW(g_files[index]));
         else
-            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"连续播放 · %s", PathFindFileNameW(g_files[index]));
+            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s连续播放 · %s", g_randomMode ? L"随机 · " : L"", PathFindFileNameW(g_files[index]));
         SetStatus(msg);
     }
 }
 
 static void NextVideo(void) {
     if (!g_fileCount) return;
-    PlayAt(g_current == (UINT)-1 ? 0 : (g_current + 1) % g_fileCount);
+    if (g_randomMode && g_fileCount > 1) {
+        UINT next = (UINT)(rand() % (g_fileCount - 1));
+        if (g_current != (UINT)-1 && next >= g_current) ++next;
+        PlayAt(next);
+    } else {
+        PlayAt(g_current == (UINT)-1 ? 0 : (g_current + 1) % g_fileCount);
+    }
+}
+
+static void ToggleRandomMode(void) {
+    g_randomMode = !g_randomMode;
+    if (g_randomMode) {
+        if (g_fileCount > 1) NextVideo();
+        else SetStatus(L"随机播放已开启");
+    } else {
+        SetStatus(L"顺序播放已开启");
+    }
+}
+
+static void OpenFileSelection(void) {
+    OPENFILENAMEW ofn = { 0 };
+    WCHAR selected[MAX_PATH] = L"";
+    WCHAR directory[MAX_PATH];
+    UINT i;
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"MP4 视频 (*.mp4)\0*.mp4\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFile = selected;
+    ofn.nMaxFile = _countof(selected);
+    ofn.lpstrInitialDir = g_playlistDir[0] ? g_playlistDir : NULL;
+    ofn.lpstrTitle = L"选择 MP4 视频";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+    wcscpy_s(directory, MAX_PATH, selected);
+    PathRemoveFileSpecW(directory);
+    RefreshPlaylist(directory);
+    for (i = 0; i < g_fileCount; ++i) {
+        if (_wcsicmp(g_files[i], selected) == 0) {
+            PlayAt(i);
+            return;
+        }
+    }
+    SetStatus(L"所选视频未能加入播放列表");
 }
 
 static void PreviousVideo(void) {
@@ -328,7 +375,7 @@ static void DeleteSelectedVideo(void) {
     }
     if (wasCurrent) g_current = (UINT)-1;
     else if (target < g_current) --g_current;
-    RefreshPlaylist();
+    RefreshPlaylist(g_playlistDir);
     if (wasCurrent && g_fileCount) {
         UINT next = target < g_fileCount ? target : g_fileCount - 1;
         PlayAt(next);
@@ -353,7 +400,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             10, 36, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
             10, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
-        RefreshPlaylist();
+        RefreshPlaylist(NULL);
         return 0;
     case WM_SIZE:
         LayoutChildren();
@@ -409,6 +456,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     if (FAILED(hr)) return 1;
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     if (FAILED(hr)) { CoUninitialize(); return 2; }
+    srand((unsigned int)(GetTickCount() ^ GetCurrentProcessId()));
 
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -443,6 +491,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             case VK_ESCAPE: DestroyWindow(g_main); continue;
             case 'F':
             case VK_RETURN: ToggleFullscreen(); continue;
+            case 'L': OpenFileSelection(); continue;
+            case 'R': ToggleRandomMode(); continue;
+            case VK_SPACE: NextVideo(); continue;
             case '0': case VK_NUMPAD0: SetPreviewMode(0); continue;
             case '1': case VK_NUMPAD1: SetPreviewMode(10); continue;
             case '2': case VK_NUMPAD2: SetPreviewMode(20); continue;
