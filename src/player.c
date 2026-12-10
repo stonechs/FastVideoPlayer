@@ -12,6 +12,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
+#include <dwmapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -29,6 +30,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 typedef struct DCompUnknown { const void **lpVtbl; } DCompUnknown;
 static const GUID IID_IDCompositionDeviceLocal = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
@@ -143,6 +145,7 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_PREVIEW 1
 #define TIMER_SMOKE 2
 #define TIMER_SMOKE_SWITCH 3
+#define TIMER_DCOMP_REFRESH 4
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 
@@ -171,18 +174,37 @@ static WCHAR g_playlistDir[MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
+static BOOL g_fullscreenTransition = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
 static int g_smokeExitCode = 0;
 static int g_smokePhase = 0;
 static BOOL g_infoVisible = FALSE;
 static WCHAR g_infoText[MAX_PATH + 320];
 static LONG_PTR g_windowStyle;
+static LONG_PTR g_windowExStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.7;
 
 static HRESULT DrawInfoOverlay(void);
 static HRESULT UpdateDCompVideoSurface(void);
 static HRESULT DetachDCompVideoSurface(void);
+static void ScheduleDCompRefresh(void);
+
+static void ConfigureWindowChrome(HWND hwnd) {
+    BOOL darkMode = TRUE;
+    COLORREF captionColor = RGB(18, 18, 18);
+    COLORREF textColor = RGB(240, 240, 240);
+    COLORREF borderColor = RGB(88, 88, 88);
+    HRESULT hr = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &darkMode, sizeof(darkMode));
+    if (FAILED(hr)) {
+        const DWORD legacyDarkModeAttribute = 19;
+        DwmSetWindowAttribute(hwnd, legacyDarkModeAttribute, &darkMode, sizeof(darkMode));
+    }
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
+    DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+}
 
 static HRESULT STDMETHODCALLTYPE Notify_QueryInterface(IMFMediaEngineNotify *self, REFIID iid, void **out);
 static ULONG STDMETHODCALLTYPE Notify_AddRef(IMFMediaEngineNotify *self);
@@ -422,14 +444,17 @@ static void LayoutChildren(void) {
         }
         MoveWindow(g_video, left, 0, max(0, width - left), height, TRUE);
     }
-    if (g_dcompReady && g_infoVisual) {
-        DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
-        DCompCommit(g_dcompDevice);
-    } else if (g_infoPanel) {
+    if (!g_dcompReady && g_infoPanel) {
         SetWindowPos(g_infoPanel, HWND_TOP,
             g_fullscreen ? 28 : 24, 28, 580, 132, SWP_NOACTIVATE);
         ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
     }
+}
+
+static void ScheduleDCompRefresh(void) {
+    if (!g_main || !g_dcompReady) return;
+    KillTimer(g_main, TIMER_DCOMP_REFRESH);
+    SetTimer(g_main, TIMER_DCOMP_REFRESH, 100, NULL);
 }
 
 static void ToggleFullscreen(void) {
@@ -439,16 +464,21 @@ static void ToggleFullscreen(void) {
         g_placement.length = sizeof(g_placement);
         GetWindowPlacement(g_main, &g_placement);
         g_windowStyle = GetWindowLongPtrW(g_main, GWL_STYLE);
+        g_windowExStyle = GetWindowLongPtrW(g_main, GWL_EXSTYLE);
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi);
         SetWindowLongPtrW(g_main, GWL_STYLE, g_windowStyle & ~(LONG_PTR)WS_OVERLAPPEDWINDOW);
+        SetWindowLongPtrW(g_main, GWL_EXSTYLE, g_windowExStyle & ~(LONG_PTR)WS_EX_WINDOWEDGE);
         g_fullscreen = TRUE;
+        g_fullscreenTransition = TRUE;
         SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
             mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
             SWP_FRAMECHANGED | (g_headlessSmokeTest ? SWP_NOACTIVATE : SWP_SHOWWINDOW));
     } else {
         SetWindowLongPtrW(g_main, GWL_STYLE, g_windowStyle ? g_windowStyle : (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        SetWindowLongPtrW(g_main, GWL_EXSTYLE, g_windowExStyle ? g_windowExStyle : WS_EX_WINDOWEDGE);
         g_fullscreen = FALSE;
+        g_fullscreenTransition = TRUE;
         if (g_headlessSmokeTest) {
             int width = g_placement.rcNormalPosition.right - g_placement.rcNormalPosition.left;
             int height = g_placement.rcNormalPosition.bottom - g_placement.rcNormalPosition.top;
@@ -460,15 +490,9 @@ static void ToggleFullscreen(void) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         }
     }
+    g_fullscreenTransition = FALSE;
     LayoutChildren();
-    /* WM_SIZE can run before g_fullscreen changes; refresh once final layout is applied. */
-    if (g_dcompReady && g_windowlessEnabled) {
-        HRESULT hr = UpdateDCompVideoSurface();
-        if (FAILED(hr)) {
-            SetStatus(L"切换显示模式后无法更新视频表面");
-            if (g_headlessSmokeTest) g_smokeExitCode = 32;
-        }
-    }
+    ScheduleDCompRefresh();
 }
 
 static void RefreshPlaylist(const WCHAR *directory) {
@@ -884,7 +908,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_SIZE:
         LayoutChildren();
-        if (g_dcompReady && g_windowlessEnabled) UpdateDCompVideoSurface();
+        if (g_dcompReady && g_windowlessEnabled) {
+            if (g_fullscreenTransition) ScheduleDCompRefresh();
+            else UpdateDCompVideoSurface();
+        }
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lParam;
@@ -899,6 +926,25 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_TIMER:
+        if (wParam == TIMER_DCOMP_REFRESH) {
+            HRESULT refreshHr = S_OK;
+            KillTimer(hwnd, TIMER_DCOMP_REFRESH);
+            if (g_infoVisual)
+                refreshHr = DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
+            if (SUCCEEDED(refreshHr)) {
+                if (g_windowlessEnabled) refreshHr = UpdateDCompVideoSurface();
+                else if (g_dcompReady) refreshHr = DCompCommit(g_dcompDevice);
+            }
+            if (FAILED(refreshHr)) SetStatus(L"切换显示模式后无法更新视频表面");
+            if (g_headlessSmokeTest && g_smokePhase == 3) {
+                if (FAILED(refreshHr)) g_smokeExitCode = 32;
+                else if (g_fullscreen) g_smokeExitCode = 37;
+                KillTimer(hwnd, TIMER_SMOKE);
+                KillTimer(hwnd, TIMER_SMOKE_SWITCH);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
         if (wParam == TIMER_SMOKE) {
             KillTimer(hwnd, TIMER_SMOKE);
             g_smokeExitCode = 34;
@@ -959,7 +1005,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 } else if (g_smokePhase == 2) {
                     g_smokePhase = 3;
                     ToggleFullscreen();
-                    if (g_smokeExitCode == 0) ToggleFullscreen();
+                    ToggleFullscreen();
+                    return 0;
                 }
                 if (g_smokePhase != 3 && g_smokeExitCode == 0) return 0;
                 KillTimer(hwnd, TIMER_SMOKE);
@@ -978,6 +1025,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         KillTimer(hwnd, TIMER_PREVIEW);
         KillTimer(hwnd, TIMER_SMOKE);
         KillTimer(hwnd, TIMER_SMOKE_SWITCH);
+        KillTimer(hwnd, TIMER_DCOMP_REFRESH);
         if (g_infoPanel) { DestroyWindow(g_infoPanel); g_infoPanel = NULL; }
         if (g_engine) {
             IMFMediaEngine_Shutdown(g_engine);
@@ -1030,9 +1078,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     wc.lpszClassName = L"MinimalMp4PlayerWindow";
     if (!RegisterClassExW(&wc)) { MFShutdown(); CoUninitialize(); return 3; }
 
-    hwnd = CreateWindowExW(0, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW,
+    hwnd = CreateWindowExW(WS_EX_WINDOWEDGE, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1000, 650, NULL, NULL, instance, NULL);
     if (!hwnd) { MFShutdown(); CoUninitialize(); return 4; }
+    ConfigureWindowChrome(hwnd);
     hr = CreateMediaEngine(g_video);
     if (FAILED(hr)) {
         if (!g_headlessSmokeTest) {
