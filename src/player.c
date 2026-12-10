@@ -146,6 +146,9 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_SMOKE 2
 #define TIMER_SMOKE_SWITCH 3
 #define TIMER_DCOMP_REFRESH 4
+#define TIMER_FULLSCREEN_REQUEST 5
+#define TIMER_SMOKE_FULLSCREEN 6
+#define FULLSCREEN_REQUEST_DELAY_MS 80
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 
@@ -175,6 +178,9 @@ static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_fullscreenTransition = FALSE;
+static BOOL g_fullscreenRequestPending = FALSE;
+static BOOL g_requestedFullscreen = FALSE;
+static BOOL g_dcompRefreshScheduled = FALSE;
 static BOOL g_playlistVisible = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
 static BOOL g_headlessSmokeSelect = FALSE;
@@ -193,6 +199,7 @@ static HRESULT UpdateDCompVideoSurface(void);
 static HRESULT DetachDCompVideoSurface(void);
 static void ScheduleDCompRefresh(void);
 static void ToggleFullscreen(void);
+static void QueueFullscreenToggle(void);
 static void FitWindowToVideoAspect(int videoWidth, int panelWidth);
 
 static void ConfigureWindowChrome(HWND hwnd) {
@@ -536,9 +543,8 @@ static void LayoutChildren(void) {
 }
 
 static void ScheduleDCompRefresh(void) {
-    if (!g_main || !g_dcompReady) return;
-    KillTimer(g_main, TIMER_DCOMP_REFRESH);
-    SetTimer(g_main, TIMER_DCOMP_REFRESH, 100, NULL);
+    if (!g_main || !g_dcompReady || g_dcompRefreshScheduled) return;
+    g_dcompRefreshScheduled = SetTimer(g_main, TIMER_DCOMP_REFRESH, 100, NULL) != 0;
 }
 
 static void TogglePlaylist(void) {
@@ -611,6 +617,18 @@ static void ToggleFullscreen(void) {
     }
     LayoutChildren();
     ScheduleDCompRefresh();
+}
+
+static void QueueFullscreenToggle(void) {
+    if (!g_main) return;
+    if (!g_fullscreenRequestPending) g_requestedFullscreen = g_fullscreen;
+    g_requestedFullscreen = !g_requestedFullscreen;
+    g_fullscreenRequestPending = TRUE;
+    KillTimer(g_main, TIMER_FULLSCREEN_REQUEST);
+    if (!SetTimer(g_main, TIMER_FULLSCREEN_REQUEST, FULLSCREEN_REQUEST_DELAY_MS, NULL)) {
+        g_fullscreenRequestPending = FALSE;
+        if (g_fullscreen != g_requestedFullscreen) ToggleFullscreen();
+    }
 }
 
 static void RefreshPlaylist(const WCHAR *directory) {
@@ -1099,22 +1117,50 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_TIMER:
+        if (wParam == TIMER_FULLSCREEN_REQUEST) {
+            KillTimer(hwnd, TIMER_FULLSCREEN_REQUEST);
+            g_fullscreenRequestPending = FALSE;
+            if (g_fullscreen != g_requestedFullscreen) ToggleFullscreen();
+            return 0;
+        }
+        if (wParam == TIMER_SMOKE_FULLSCREEN) {
+            KillTimer(hwnd, TIMER_SMOKE_FULLSCREEN);
+            if (g_smokePhase == 3) {
+                if (!g_fullscreen || g_smokeExitCode) {
+                    if (!g_smokeExitCode) g_smokeExitCode = 43;
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                g_smokePhase = 4;
+                for (UINT i = 0; i < 15; ++i) QueueFullscreenToggle();
+                SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 300, NULL);
+            } else if (g_smokePhase == 4) {
+                if (g_fullscreen || g_fullscreenRequestPending) {
+                    if (!g_smokeExitCode) g_smokeExitCode = 44;
+                }
+                KillTimer(hwnd, TIMER_SMOKE);
+                KillTimer(hwnd, TIMER_SMOKE_SWITCH);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
         if (wParam == TIMER_DCOMP_REFRESH) {
             HRESULT refreshHr = S_OK;
             KillTimer(hwnd, TIMER_DCOMP_REFRESH);
+            g_dcompRefreshScheduled = FALSE;
+            if (g_fullscreenRequestPending) {
+                ScheduleDCompRefresh();
+                return 0;
+            }
             if (g_infoVisual)
                 refreshHr = DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
             if (SUCCEEDED(refreshHr)) {
                 if (g_windowlessEnabled) refreshHr = UpdateDCompVideoSurface();
                 else if (g_dcompReady) refreshHr = DCompCommit(g_dcompDevice);
             }
-            if (FAILED(refreshHr)) SetStatus(L"切换显示模式后无法更新视频表面");
-            if (g_headlessSmokeTest && g_smokePhase == 3) {
-                if (FAILED(refreshHr)) g_smokeExitCode = 32;
-                else if (g_fullscreen) g_smokeExitCode = 37;
-                KillTimer(hwnd, TIMER_SMOKE);
-                KillTimer(hwnd, TIMER_SMOKE_SWITCH);
-                DestroyWindow(hwnd);
+            if (FAILED(refreshHr)) {
+                SetStatus(L"切换显示模式后无法更新视频表面");
+                if (g_headlessSmokeTest && !g_smokeExitCode) g_smokeExitCode = 32;
             }
             return 0;
         }
@@ -1185,8 +1231,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     return 0;
                 } else if (g_smokePhase == 2) {
                     g_smokePhase = 3;
-                    ToggleFullscreen();
-                    ToggleFullscreen();
+                    for (UINT i = 0; i < 17; ++i) QueueFullscreenToggle();
+                    SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 300, NULL);
                     return 0;
                 }
                 if (g_smokePhase != 3 && g_smokeExitCode == 0) return 0;
@@ -1207,6 +1253,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         KillTimer(hwnd, TIMER_SMOKE);
         KillTimer(hwnd, TIMER_SMOKE_SWITCH);
         KillTimer(hwnd, TIMER_DCOMP_REFRESH);
+        KillTimer(hwnd, TIMER_FULLSCREEN_REQUEST);
+        KillTimer(hwnd, TIMER_SMOKE_FULLSCREEN);
+        g_fullscreenRequestPending = FALSE;
+        g_dcompRefreshScheduled = FALSE;
         if (g_infoPanel) { DestroyWindow(g_infoPanel); g_infoPanel = NULL; }
         if (g_engine) {
             IMFMediaEngine_Shutdown(g_engine);
@@ -1326,7 +1376,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             switch (msg.wParam) {
             case VK_ESCAPE: DestroyWindow(g_main); continue;
             case 'F':
-            case VK_RETURN: ToggleFullscreen(); continue;
+            case VK_RETURN:
+                if ((msg.lParam & 0x40000000L) == 0) QueueFullscreenToggle();
+                continue;
             case 'L':
                 if (GetKeyState(VK_CONTROL) & 0x8000) OpenFileSelection();
                 else TogglePlaylist();
