@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-建立纯 C、Win32 + Media Foundation `IMFMediaEngine` 播放器原型，包含工作目录清单、自动切换、10 秒试播、音量/跳转、全屏切换和删除快捷键。
+建立纯 C、Win32 + Media Foundation `IMFMediaEngine` 播放器原型，包含工作目录清单、自动切换、5/10/20/30 秒试播与正常连续播放模式、音量/跳转、全屏切换、Esc 退出和删除快捷键。
 
 ## 验证
 

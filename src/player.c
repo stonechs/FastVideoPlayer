@@ -25,7 +25,6 @@
 #define APP_NAME L"MP4 极简播放器"
 #define MAX_FILES 2048
 #define TIMER_PREVIEW 1
-#define PREVIEW_SECONDS 10
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 
@@ -43,6 +42,7 @@ static ID3D11Device *g_d3dDevice;
 static ID3D11DeviceContext *g_d3dContext;
 static WCHAR g_files[MAX_FILES][MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
+static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE;
 static LONG_PTR g_windowStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
@@ -91,6 +91,24 @@ static HRESULT STDMETHODCALLTYPE Notify_Event(IMFMediaEngineNotify *self, DWORD 
 
 static void SetStatus(const WCHAR *message) {
     if (g_status) SetWindowTextW(g_status, message ? message : L"");
+}
+
+static void ArmPreviewTimer(void) {
+    KillTimer(g_main, TIMER_PREVIEW);
+    if (g_engine && g_current != (UINT)-1 && g_previewSeconds > 0)
+        SetTimer(g_main, TIMER_PREVIEW, g_previewSeconds * 1000, NULL);
+}
+
+static void SetPreviewMode(UINT seconds) {
+    WCHAR msg[96];
+    g_previewSeconds = seconds;
+    ArmPreviewTimer();
+    if (seconds == 0) {
+        SetStatus(L"正常连续播放");
+    } else {
+        _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%u 秒试播", seconds);
+        SetStatus(msg);
+    }
 }
 
 static void LayoutChildren(void) {
@@ -246,10 +264,13 @@ static void PlayAt(UINT index) {
         return;
     }
     IMFMediaEngine_SetVolume(g_engine, g_muted ? 0.0 : g_volume);
-    SetTimer(g_main, TIMER_PREVIEW, PREVIEW_SECONDS * 1000, NULL);
+    ArmPreviewTimer();
     {
         WCHAR msg[MAX_PATH + 80];
-        _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"试播 10 秒 · %s", PathFindFileNameW(g_files[index]));
+        if (g_previewSeconds > 0)
+            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%u 秒试播 · %s", g_previewSeconds, PathFindFileNameW(g_files[index]));
+        else
+            _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"连续播放 · %s", PathFindFileNameW(g_files[index]));
         SetStatus(msg);
     }
 }
@@ -274,7 +295,6 @@ static void SeekBy(double delta) {
     if (duration > 0 && now > duration) now = duration;
     if (now < 0) now = 0;
     IMFMediaEngine_SetCurrentTime(g_engine, now);
-    SetTimer(g_main, TIMER_PREVIEW, PREVIEW_SECONDS * 1000, NULL);
 }
 
 static void AdjustVolume(int delta) {
@@ -420,8 +440,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
         if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
             (msg.hwnd == g_main || IsChild(g_main, msg.hwnd))) {
             switch (msg.wParam) {
+            case VK_ESCAPE: DestroyWindow(g_main); continue;
             case 'F':
             case VK_RETURN: ToggleFullscreen(); continue;
+            case '0': case VK_NUMPAD0: SetPreviewMode(0); continue;
+            case '1': case VK_NUMPAD1: SetPreviewMode(10); continue;
+            case '2': case VK_NUMPAD2: SetPreviewMode(20); continue;
+            case '3': case VK_NUMPAD3: SetPreviewMode(30); continue;
+            case '9': case VK_NUMPAD9: SetPreviewMode(5); continue;
             case VK_LEFT: SeekBy(-SEEK_SECONDS); continue;
             case VK_RIGHT: SeekBy(SEEK_SECONDS); continue;
             case VK_UP: AdjustVolume(5); continue;
