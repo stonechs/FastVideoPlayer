@@ -823,38 +823,45 @@ static void EnsureFullscreenLayout(void) {
         LayoutChildren();
 }
 
-static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
+static HRESULT ConfigureVideoStreamDestination(void) {
     IMFMediaEngineEx *engineEx = NULL;
-    HANDLE swapchain = NULL;
     DWORD aspectWidth = 0, aspectHeight = 0;
-    RECT dest;
+    RECT dest, client;
     HRESULT hr;
-    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable || g_holdOldSurfaceUntilFirstFrame) return;
+    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable) return E_UNEXPECTED;
     EnsureFullscreenLayout();
-    GetClientRect(g_video, &dest);
+    if (!GetClientRect(g_video, &dest)) return HRESULT_FROM_WIN32(GetLastError());
     if (g_headlessSmokeTest && g_fullscreen) {
-        RECT client;
-        if (!GetClientRect(g_main, &client) || dest.right != client.right || dest.bottom != client.bottom) {
-            g_smokeExitCode = 48;
-            PostMessageW(g_main, WM_CLOSE, 0, 0);
-            return;
-        }
+        if (!GetClientRect(g_main, &client) || dest.right != client.right || dest.bottom != client.bottom)
+            return E_UNEXPECTED;
     }
-    if (dest.right <= 0) dest.right = 640;
-    if (dest.bottom <= 0) dest.bottom = 480;
+    if (dest.right <= 0 || dest.bottom <= 0) return E_INVALIDARG;
     hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
     if (SUCCEEDED(hr) && !g_windowlessEnabled) {
         hr = IMFMediaEngineEx_EnableWindowlessSwapchainMode(engineEx, TRUE);
         if (SUCCEEDED(hr)) g_windowlessEnabled = TRUE;
     }
-    if (SUCCEEDED(hr)) IMFMediaEngineEx_GetVideoAspectRatio(engineEx, &aspectWidth, &aspectHeight);
-    if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &dest, NULL);
+    if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(IMFMediaEngineEx_GetVideoAspectRatio(engineEx, &aspectWidth, &aspectHeight)) &&
+            aspectWidth && aspectHeight)
+            g_videoAspect = (double)aspectWidth / (double)aspectHeight;
+        hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &dest, NULL);
+    }
+    if (engineEx) IMFMediaEngineEx_Release(engineEx);
+    return hr;
+}
+
+static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
+    IMFMediaEngineEx *engineEx = NULL;
+    HANDLE swapchain = NULL;
+    HRESULT hr;
+    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable || g_holdOldSurfaceUntilFirstFrame) return;
+    hr = ConfigureVideoStreamDestination();
+    if (SUCCEEDED(hr))
+        hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
     if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_GetVideoSwapchainHandle(engineEx, &swapchain);
     if (engineEx) IMFMediaEngineEx_Release(engineEx);
-    if (SUCCEEDED(hr)) {
-        if (aspectWidth && aspectHeight) g_videoAspect = (double)aspectWidth / (double)aspectHeight;
-        hr = ApplyDCompVideoSurface(swapchain);
-    }
+    if (SUCCEEDED(hr)) hr = ApplyDCompVideoSurface(swapchain);
     g_surfaceUpdateResult = hr;
     if (FAILED(hr)) {
         SetStatus(L"切换显示模式后无法更新视频表面");
@@ -1283,7 +1290,16 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (IMFMediaEngine_GetReadyState(g_engine) < MF_MEDIA_ENGINE_READY_HAVE_METADATA) return 0;
             g_mediaMetadataAvailable = TRUE;
             if (g_dcompReady && g_holdOldSurfaceUntilFirstFrame) {
-                /* Start after the metadata notification has fully unwound. */
+                /* Configure the full destination before Play can render the new source's first frame. */
+                g_surfaceUpdateResult = ConfigureVideoStreamDestination();
+                if (FAILED(g_surfaceUpdateResult)) {
+                    SetStatus(L"无法设置新视频的显示区域");
+                    if (g_headlessSmokeTest) {
+                        g_smokeExitCode = 49;
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
                 if (!g_heldSourceStarted)
                     PostMessageW(hwnd, WM_APP_START_HELD_SOURCE, 0, 0);
                 return 0;
