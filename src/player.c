@@ -133,6 +133,10 @@ static HRESULT DCompSetContent(DCompUnknown *visual, IUnknown *content) {
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, IUnknown *);
     return ((Fn)visual->lpVtbl[15])(visual, content);
 }
+static HRESULT DCompSetTransform(DCompUnknown *visual, const D2D1_MATRIX_3X2_F *matrix) {
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, const D2D1_MATRIX_3X2_F *);
+    return ((Fn)visual->lpVtbl[8])(visual, matrix);
+}
 static HRESULT DCompCommit(DCompUnknown *device) {
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *);
     return ((Fn)device->lpVtbl[3])(device);
@@ -196,11 +200,13 @@ static LONG_PTR g_windowStyle;
 static LONG_PTR g_windowExStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.0;
+static UINT g_videoRotation = 0;
 
 static HRESULT DrawInfoOverlay(void);
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending);
 static HRESULT DetachDCompVideoSurface(void);
 static HRESULT ApplyDCompVideoSurface(HANDLE swapchain);
+static HRESULT ApplyVideoRotation(void);
 static void ScheduleDCompRefresh(void);
 static void ToggleFullscreen(void);
 static void QueueFullscreenToggle(void);
@@ -416,6 +422,46 @@ static void ToggleMediaInfo(void) {
     }
 }
 
+static HRESULT ApplyVideoRotation(void) {
+    D2D1_MATRIX_3X2_F matrix = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    RECT rc;
+    FLOAT cx, cy, scale = 1.0f;
+    FLOAT cosine, sine;
+    HRESULT hr;
+    if (!g_dcompReady || !g_mediaVisual || !g_video) return S_OK;
+    if (g_videoRotation == 0) hr = DCompSetTransform(g_mediaVisual, &matrix);
+    else {
+        if (!GetClientRect(g_video, &rc)) return HRESULT_FROM_WIN32(GetLastError());
+        cx = (FLOAT)(rc.right - rc.left) * 0.5f;
+        cy = (FLOAT)(rc.bottom - rc.top) * 0.5f;
+        if (g_videoRotation == 90 || g_videoRotation == 270)
+            if (cx > 0.0f && cy > 0.0f) scale = min(cx / cy, cy / cx);
+        cosine = g_videoRotation == 180 ? -1.0f : 0.0f;
+        sine = g_videoRotation == 90 ? 1.0f : (g_videoRotation == 270 ? -1.0f : 0.0f);
+        matrix.m11 = cosine * scale;
+        matrix.m12 = sine * scale;
+        matrix.m21 = -sine * scale;
+        matrix.m22 = cosine * scale;
+        matrix.dx = cx - matrix.m11 * cx - matrix.m21 * cy;
+        matrix.dy = cy - matrix.m12 * cx - matrix.m22 * cy;
+        hr = DCompSetTransform(g_mediaVisual, &matrix);
+    }
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+    return hr;
+}
+
+static void RotateVideo(void) {
+    if (!g_dcompReady) {
+        SetStatus(L"当前显示路径不支持旋转");
+        return;
+    }
+    g_videoRotation = (g_videoRotation + 90) % 360;
+    if (FAILED(ApplyVideoRotation())) {
+        g_videoRotation = (g_videoRotation + 270) % 360;
+        SetStatus(L"视频旋转失败");
+    }
+}
+
 static void ArmPreviewTimer(void) {
     KillTimer(g_main, TIMER_PREVIEW);
     if (g_engine && g_current != (UINT)-1 && g_previewSeconds > 0)
@@ -620,6 +666,7 @@ static void ToggleFullscreen(void) {
         }
     }
     LayoutChildren();
+    ApplyVideoRotation();
     ScheduleDCompRefresh();
 }
 
@@ -1086,6 +1133,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_SIZE:
         LayoutChildren();
+        ApplyVideoRotation();
         if (g_dcompReady && g_mediaMetadataAvailable) ScheduleDCompRefresh();
         return 0;
     case WM_GETMINMAXINFO: {
@@ -1419,7 +1467,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
                 if (GetKeyState(VK_CONTROL) & 0x8000) OpenFileSelection();
                 else TogglePlaylist();
                 continue;
-            case 'R': ToggleRandomMode(); continue;
+            case 'R':
+                if (GetKeyState(VK_CONTROL) & 0x8000) {
+                    if ((msg.lParam & 0x40000000L) == 0) RotateVideo();
+                } else ToggleRandomMode();
+                continue;
             case VK_TAB: ToggleMediaInfo(); continue;
             case VK_SPACE: NextVideo(); continue;
             case '0': case VK_NUMPAD0: SetPreviewMode(0); continue;
