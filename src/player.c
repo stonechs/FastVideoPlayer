@@ -10,6 +10,7 @@
 #include <mfmediaengine.h>
 #include <d2d1.h>
 #include <d3d11.h>
+#include <d3d10.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <dwmapi.h>
@@ -35,6 +36,7 @@
 typedef struct DCompUnknown { const void **lpVtbl; } DCompUnknown;
 static const GUID IID_IDCompositionDeviceLocal = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
 static const GUID IID_IDXGIDeviceLocal = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+static const GUID IID_ID3D10MultithreadLocal = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
 static const GUID IID_IDXGISurfaceLocal = { 0xcafcb56c, 0x6ac3, 0x4889, { 0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec } };
 static const GUID IID_IDXGISurface1Local = { 0x4ae63092, 0x6327, 0x4c1b, { 0x80, 0xae, 0xbf, 0xe1, 0x2e, 0xa3, 0x2b, 0x86 } };
 static const GUID IID_IDWriteFactoryLocal = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
@@ -145,12 +147,9 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_PREVIEW 1
 #define TIMER_SMOKE 2
 #define TIMER_SMOKE_SWITCH 3
-#define TIMER_FULLSCREEN_COOLDOWN 5
 #define TIMER_SMOKE_FULLSCREEN 6
-#define FULLSCREEN_COOLDOWN_MS 300
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
-#define WM_APP_SURFACE_READY (WM_APP + 2)
 #define WM_APP_DCOMP_REFRESH (WM_APP + 3)
 #define WM_APP_START_HELD_SOURCE (WM_APP + 4)
 
@@ -159,18 +158,6 @@ typedef struct NotifyObject {
     LONG refs;
     HWND hwnd;
 } NotifyObject;
-
-typedef struct SurfaceUpdateRequest {
-    IUnknown iface;
-    LONG refs;
-    IMFMediaEngine *engine;
-    HWND hwnd;
-    RECT dest;
-    UINT generation;
-    HRESULT hr;
-    HANDLE swapchain;
-    DWORD aspectWidth, aspectHeight;
-} SurfaceUpdateRequest;
 
 static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
 static WNDPROC g_videoOriginalProc;
@@ -194,17 +181,9 @@ static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_fullscreenTransition = FALSE;
-static BOOL g_fullscreenRequestPending = FALSE;
-static BOOL g_requestedFullscreen = FALSE;
-static BOOL g_fullscreenCooldownActive = FALSE;
 static BOOL g_dcompRefreshScheduled = FALSE;
-static BOOL g_surfaceUpdateInFlight = FALSE;
-static BOOL g_surfaceUpdateAgain = FALSE;
-static BOOL g_surfaceMetadataPending = FALSE;
 static BOOL g_mediaMetadataAvailable = FALSE;
-static UINT g_surfaceGeneration = 0;
 static HRESULT g_surfaceUpdateResult = S_OK;
-static IMFAsyncCallback g_surfaceCallback;
 static BOOL g_playlistVisible = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
 static BOOL g_headlessSmokeSelect = FALSE;
@@ -221,6 +200,7 @@ static double g_volume = 0.0;
 static HRESULT DrawInfoOverlay(void);
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending);
 static HRESULT DetachDCompVideoSurface(void);
+static HRESULT ApplyDCompVideoSurface(HANDLE swapchain);
 static void ScheduleDCompRefresh(void);
 static void ToggleFullscreen(void);
 static void QueueFullscreenToggle(void);
@@ -644,19 +624,7 @@ static void ToggleFullscreen(void) {
 }
 
 static void QueueFullscreenToggle(void) {
-    if (!g_main) return;
-    if (!g_fullscreenCooldownActive) {
-        ToggleFullscreen();
-        g_requestedFullscreen = g_fullscreen;
-        g_fullscreenRequestPending = FALSE;
-        g_fullscreenCooldownActive = TRUE;
-        if (!SetTimer(g_main, TIMER_FULLSCREEN_COOLDOWN, FULLSCREEN_COOLDOWN_MS, NULL))
-            g_fullscreenCooldownActive = FALSE;
-        return;
-    }
-    if (!g_fullscreenRequestPending) g_requestedFullscreen = g_fullscreen;
-    g_requestedFullscreen = !g_requestedFullscreen;
-    g_fullscreenRequestPending = (g_requestedFullscreen != g_fullscreen);
+    ToggleFullscreen();
 }
 
 static void RefreshPlaylist(const WCHAR *directory) {
@@ -718,6 +686,19 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
             &g_d3dDevice, &level, &g_d3dContext);
     }
     if (SUCCEEDED(hr)) {
+        ID3D10Multithread *multithread = NULL;
+        hr = ID3D11Device_QueryInterface(g_d3dDevice, &IID_ID3D10MultithreadLocal, (void **)&multithread);
+        if (SUCCEEDED(hr)) {
+            ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
+            if (!ID3D10Multithread_GetMultithreadProtected(multithread)) hr = E_FAIL;
+            ID3D10Multithread_Release(multithread);
+        }
+    }
+    if (FAILED(hr) && g_d3dDevice) {
+        if (g_d3dContext) { ID3D11DeviceContext_Release(g_d3dContext); g_d3dContext = NULL; }
+        ID3D11Device_Release(g_d3dDevice); g_d3dDevice = NULL;
+    }
+    if (SUCCEEDED(hr)) {
         hr = MFCreateDXGIDeviceManager(&resetToken, &g_dxgiManager);
         if (SUCCEEDED(hr)) hr = IMFDXGIDeviceManager_ResetDevice(g_dxgiManager, (IUnknown *)g_d3dDevice, resetToken);
         if (FAILED(hr)) {
@@ -775,142 +756,35 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE SurfaceRequest_QueryInterface(IUnknown *self, REFIID iid, void **out) {
-    if (!out) return E_POINTER;
-    *out = NULL;
-    if (IsEqualIID(iid, &IID_IUnknown)) {
-        *out = self;
-        IUnknown_AddRef(self);
-        return S_OK;
-    }
-    return E_NOINTERFACE;
-}
-
-static ULONG STDMETHODCALLTYPE SurfaceRequest_AddRef(IUnknown *self) {
-    return (ULONG)InterlockedIncrement(&((SurfaceUpdateRequest *)self)->refs);
-}
-
-static ULONG STDMETHODCALLTYPE SurfaceRequest_Release(IUnknown *self) {
-    SurfaceUpdateRequest *request = (SurfaceUpdateRequest *)self;
-    LONG refs = InterlockedDecrement(&request->refs);
-    if (!refs) {
-        if (request->engine) IMFMediaEngine_Release(request->engine);
-        HeapFree(GetProcessHeap(), 0, request);
-    }
-    return (ULONG)refs;
-}
-
-static IUnknownVtbl g_surfaceRequestVtbl = {
-    SurfaceRequest_QueryInterface, SurfaceRequest_AddRef, SurfaceRequest_Release
-};
-
-static ULONG STDMETHODCALLTYPE SurfaceCallback_AddRef(IMFAsyncCallback *self);
-
-static HRESULT STDMETHODCALLTYPE SurfaceCallback_QueryInterface(IMFAsyncCallback *self, REFIID iid, void **out) {
-    (void)self;
-    if (!out) return E_POINTER;
-    *out = NULL;
-    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFAsyncCallback)) {
-        *out = &g_surfaceCallback;
-        SurfaceCallback_AddRef((IMFAsyncCallback *)*out);
-        return S_OK;
-    }
-    return E_NOINTERFACE;
-}
-
-static ULONG STDMETHODCALLTYPE SurfaceCallback_AddRef(IMFAsyncCallback *self) {
-    (void)self;
-    return 2;
-}
-
-static ULONG STDMETHODCALLTYPE SurfaceCallback_Release(IMFAsyncCallback *self) {
-    (void)self;
-    return 1;
-}
-
-static HRESULT STDMETHODCALLTYPE SurfaceCallback_GetParameters(IMFAsyncCallback *self,
-        DWORD *flags, DWORD *queue) {
-    (void)self;
-    if (flags) *flags = 0;
-    if (queue) *queue = MFASYNC_CALLBACK_QUEUE_STANDARD;
-    return S_OK;
-}
-
-static HRESULT STDMETHODCALLTYPE SurfaceCallback_Invoke(IMFAsyncCallback *self, IMFAsyncResult *result) {
-    SurfaceUpdateRequest *request = NULL;
+static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     IMFMediaEngineEx *engineEx = NULL;
+    HANDLE swapchain = NULL;
+    DWORD aspectWidth = 0, aspectHeight = 0;
+    RECT dest;
     HRESULT hr;
-    (void)self;
-    hr = IMFAsyncResult_GetState(result, (IUnknown **)&request);
-    if (SUCCEEDED(hr)) hr = IMFMediaEngine_QueryInterface(request->engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
+    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable || g_holdOldSurfaceUntilFirstFrame) return;
+    GetClientRect(g_video, &dest);
+    if (dest.right <= 0) dest.right = 640;
+    if (dest.bottom <= 0) dest.bottom = 480;
+    hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
     if (SUCCEEDED(hr) && !g_windowlessEnabled) {
         hr = IMFMediaEngineEx_EnableWindowlessSwapchainMode(engineEx, TRUE);
         if (SUCCEEDED(hr)) g_windowlessEnabled = TRUE;
     }
-    if (SUCCEEDED(hr))
-        IMFMediaEngineEx_GetVideoAspectRatio(engineEx, &request->aspectWidth, &request->aspectHeight);
-    if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &request->dest, NULL);
-    if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_GetVideoSwapchainHandle(engineEx, &request->swapchain);
+    if (SUCCEEDED(hr)) IMFMediaEngineEx_GetVideoAspectRatio(engineEx, &aspectWidth, &aspectHeight);
+    if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_UpdateVideoStream(engineEx, NULL, &dest, NULL);
+    if (SUCCEEDED(hr)) hr = IMFMediaEngineEx_GetVideoSwapchainHandle(engineEx, &swapchain);
     if (engineEx) IMFMediaEngineEx_Release(engineEx);
-    if (request) {
-        request->hr = hr;
-        if (!PostMessageW(request->hwnd, WM_APP_SURFACE_READY, 0, (LPARAM)request))
-            SurfaceRequest_Release((IUnknown *)request);
+    if (SUCCEEDED(hr)) {
+        if (aspectWidth && aspectHeight) g_videoAspect = (double)aspectWidth / (double)aspectHeight;
+        hr = ApplyDCompVideoSurface(swapchain);
     }
-    return hr;
-}
-
-static IMFAsyncCallbackVtbl g_surfaceCallbackVtbl = {
-    SurfaceCallback_QueryInterface, SurfaceCallback_AddRef, SurfaceCallback_Release,
-    SurfaceCallback_GetParameters, SurfaceCallback_Invoke
-};
-static IMFAsyncCallback g_surfaceCallback = { &g_surfaceCallbackVtbl };
-
-static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
-    SurfaceUpdateRequest *request;
-    RECT dest;
-    HRESULT hr;
-    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable || g_holdOldSurfaceUntilFirstFrame) return;
-    if (metadataPending) g_surfaceMetadataPending = TRUE;
-    GetClientRect(g_video, &dest);
-    if (dest.right <= 0) dest.right = 640;
-    if (dest.bottom <= 0) dest.bottom = 480;
-    ++g_surfaceGeneration;
-    if (g_surfaceUpdateInFlight) {
-        g_surfaceUpdateAgain = TRUE;
-        return;
-    }
-    request = (SurfaceUpdateRequest *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*request));
-    if (!request) {
-        g_surfaceUpdateResult = E_OUTOFMEMORY;
-        SetStatus(L"视频表面更新失败：内存不足");
-        if (g_headlessSmokeTest && !g_smokeExitCode) g_smokeExitCode = 32;
-        if (g_surfaceMetadataPending) {
-            g_surfaceMetadataPending = FALSE;
-            PostMessageW(g_main, WM_APP_MEDIA_EVENT, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 1);
-        }
-        return;
-    }
-    request->iface.lpVtbl = &g_surfaceRequestVtbl;
-    request->refs = 1;
-    request->engine = g_engine;
-    IMFMediaEngine_AddRef(request->engine);
-    request->hwnd = g_main;
-    request->dest = dest;
-    request->generation = g_surfaceGeneration;
-    g_surfaceUpdateInFlight = TRUE;
-    hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, &g_surfaceCallback, (IUnknown *)request);
-    SurfaceRequest_Release((IUnknown *)request);
+    g_surfaceUpdateResult = hr;
     if (FAILED(hr)) {
-        g_surfaceUpdateInFlight = FALSE;
-        g_surfaceUpdateResult = hr;
-        SetStatus(L"无法排队更新视频画面");
+        SetStatus(L"切换显示模式后无法更新视频表面");
         if (g_headlessSmokeTest && !g_smokeExitCode) g_smokeExitCode = 32;
-        if (g_surfaceMetadataPending) {
-            g_surfaceMetadataPending = FALSE;
-            PostMessageW(g_main, WM_APP_MEDIA_EVENT, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 1);
-        }
     }
+    if (metadataPending) PostMessageW(g_main, WM_APP_MEDIA_EVENT, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 1);
 }
 
 static HRESULT ApplyDCompVideoSurface(HANDLE swapchain) {
@@ -1015,10 +889,7 @@ static void PlayAt(UINT index) {
     g_holdOldSurfaceUntilFirstFrame = g_dcompReady && g_dcompSurface != NULL;
     g_heldSourceStarted = FALSE;
     g_mediaMetadataAvailable = FALSE;
-    g_surfaceMetadataPending = FALSE;
-    g_surfaceUpdateAgain = FALSE;
     g_surfaceUpdateResult = S_OK;
-    ++g_surfaceGeneration;
     if (g_current != (UINT)-1) {
         IMFMediaEngine_Pause(g_engine);
         if (!g_holdOldSurfaceUntilFirstFrame && FAILED(DetachDCompVideoSurface()))
@@ -1270,22 +1141,6 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_TIMER:
-        if (wParam == TIMER_FULLSCREEN_COOLDOWN) {
-            KillTimer(hwnd, TIMER_FULLSCREEN_COOLDOWN);
-            g_fullscreenCooldownActive = FALSE;
-            if (g_fullscreenRequestPending && g_fullscreen != g_requestedFullscreen) {
-                g_fullscreenRequestPending = FALSE;
-                ToggleFullscreen();
-                g_requestedFullscreen = g_fullscreen;
-                g_fullscreenCooldownActive = TRUE;
-                if (!SetTimer(hwnd, TIMER_FULLSCREEN_COOLDOWN, FULLSCREEN_COOLDOWN_MS, NULL))
-                    g_fullscreenCooldownActive = FALSE;
-            } else {
-                g_fullscreenRequestPending = FALSE;
-                g_requestedFullscreen = g_fullscreen;
-            }
-            return 0;
-        }
         if (wParam == TIMER_SMOKE_FULLSCREEN) {
             KillTimer(hwnd, TIMER_SMOKE_FULLSCREEN);
             if (g_smokePhase == 3) {
@@ -1298,7 +1153,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 for (UINT i = 0; i < 15; ++i) QueueFullscreenToggle();
                 SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 1000, NULL);
             } else if (g_smokePhase == 4) {
-                if (g_fullscreen || g_fullscreenRequestPending) {
+                if (g_fullscreen) {
                     if (!g_smokeExitCode) g_smokeExitCode = 44;
                 }
                 KillTimer(hwnd, TIMER_SMOKE);
@@ -1428,35 +1283,6 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             }
         }
         return 0;
-    case WM_APP_SURFACE_READY: {
-        SurfaceUpdateRequest *request = (SurfaceUpdateRequest *)lParam;
-        BOOL metadataPending;
-        HRESULT updateHr;
-        if (!request) return 0;
-        g_surfaceUpdateInFlight = FALSE;
-        updateHr = request->hr;
-        if (SUCCEEDED(updateHr) && request->generation == g_surfaceGeneration && !g_surfaceUpdateAgain) {
-            if (request->aspectWidth && request->aspectHeight)
-                g_videoAspect = (double)request->aspectWidth / (double)request->aspectHeight;
-            updateHr = ApplyDCompVideoSurface(request->swapchain);
-        }
-        SurfaceRequest_Release((IUnknown *)request);
-        if (g_surfaceUpdateAgain) {
-            g_surfaceUpdateAgain = FALSE;
-            RequestDCompVideoSurfaceUpdate(FALSE);
-            return 0;
-        }
-        g_surfaceUpdateResult = updateHr;
-        if (FAILED(updateHr)) {
-            SetStatus(L"切换显示模式后无法更新视频表面");
-            if (g_headlessSmokeTest && !g_smokeExitCode) g_smokeExitCode = 32;
-            DCompCommit(g_dcompDevice);
-        }
-        metadataPending = g_surfaceMetadataPending;
-        g_surfaceMetadataPending = FALSE;
-        if (metadataPending) PostMessageW(hwnd, WM_APP_MEDIA_EVENT, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 1);
-        return 0;
-    }
     case WM_APP_DCOMP_REFRESH:
         g_dcompRefreshScheduled = FALSE;
         if (g_infoVisual) DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
@@ -1466,10 +1292,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         KillTimer(hwnd, TIMER_PREVIEW);
         KillTimer(hwnd, TIMER_SMOKE);
         KillTimer(hwnd, TIMER_SMOKE_SWITCH);
-        KillTimer(hwnd, TIMER_FULLSCREEN_COOLDOWN);
         KillTimer(hwnd, TIMER_SMOKE_FULLSCREEN);
-        g_fullscreenRequestPending = FALSE;
-        g_fullscreenCooldownActive = FALSE;
         g_dcompRefreshScheduled = FALSE;
         if (g_infoPanel) { DestroyWindow(g_infoPanel); g_infoPanel = NULL; }
         if (g_engine) {
