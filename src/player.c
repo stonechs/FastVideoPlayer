@@ -805,7 +805,8 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
 
 static void EnsureFullscreenLayout(void) {
     MONITORINFO mi;
-    RECT current;
+    RECT current, mainClient, videoClient;
+    BOOL layoutChanged = FALSE;
     if (!g_fullscreen || !g_main) return;
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi) ||
@@ -815,8 +816,11 @@ static void EnsureFullscreenLayout(void) {
         SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
             mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
             SWP_FRAMECHANGED | (g_headlessSmokeTest ? SWP_NOACTIVATE : SWP_SHOWWINDOW));
-        LayoutChildren();
+        layoutChanged = TRUE;
     }
+    if (!GetClientRect(g_main, &mainClient) || !GetClientRect(g_video, &videoClient)) return;
+    if (layoutChanged || videoClient.right != mainClient.right || videoClient.bottom != mainClient.bottom)
+        LayoutChildren();
 }
 
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
@@ -826,7 +830,16 @@ static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     RECT dest;
     HRESULT hr;
     if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable || g_holdOldSurfaceUntilFirstFrame) return;
+    EnsureFullscreenLayout();
     GetClientRect(g_video, &dest);
+    if (g_headlessSmokeTest && g_fullscreen) {
+        RECT client;
+        if (!GetClientRect(g_main, &client) || dest.right != client.right || dest.bottom != client.bottom) {
+            g_smokeExitCode = 48;
+            PostMessageW(g_main, WM_CLOSE, 0, 0);
+            return;
+        }
+    }
     if (dest.right <= 0) dest.right = 640;
     if (dest.bottom <= 0) dest.bottom = 480;
     hr = IMFMediaEngine_QueryInterface(g_engine, &IID_IMFMediaEngineEx, (void **)&engineEx);
@@ -841,7 +854,6 @@ static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     if (SUCCEEDED(hr)) {
         if (aspectWidth && aspectHeight) g_videoAspect = (double)aspectWidth / (double)aspectHeight;
         hr = ApplyDCompVideoSurface(swapchain);
-        if (SUCCEEDED(hr)) EnsureFullscreenLayout();
     }
     g_surfaceUpdateResult = hr;
     if (FAILED(hr)) {
@@ -1239,6 +1251,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 UINT current = g_fileCount > 1 ? (g_current + 1) % g_fileCount : g_current;
                 g_smokePhase = 2;
                 ToggleFullscreen();
+                MoveWindow(g_video, 0, 0, 120, 80, TRUE);
                 PlayAt(current);
                 if (!g_playWhenVisualReady) {
                     g_smokeExitCode = 35;

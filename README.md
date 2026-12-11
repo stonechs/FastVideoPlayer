@@ -1,4 +1,4 @@
-# FastVideoPlayer V1.1.6
+# FastVideoPlayer V1.1.7
 
 FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器。播放和视频输出采用 Windows Media Foundation `IMFMediaEngine`、D3D11、DXGI 与 DirectComposition 系统组件。x64 版本动态链接 UCRT/VCRUNTIME，目标机可能需要安装 Microsoft Visual C++ Runtime；x86 版本使用系统 `msvcrt.dll`。
 
@@ -10,12 +10,12 @@ FastVideoPlayer 是一个使用纯 C 和 Win32 API 编写的轻量 MP4 播放器
 build\build.bat
 ```
 
-构建脚本读取 `VERSION`，生成 x64 `dist\V1.1.6\FastVideoPlayer.exe` 和 x86 `dist\V1.1.6\FastVideoPlayer-x86-msvcrt.exe`；中间文件放在 `work\x64\` 和 `work\x86-msvcrt\`。x64 使用 LLVM Clang/LLD 与 `/MD`，x86 使用 LLVM Clang GNU 目标和 GNU ld，并链接系统 `msvcrt.dll`。`/EHs-c-` 关闭 x64 语言级 C++ 异常；x64 系统栈展开元数据仍保留。
+构建脚本读取 `VERSION`，生成 x64 `dist\V1.1.7\FastVideoPlayer.exe` 和 x86 `dist\V1.1.7\FastVideoPlayer-x86-msvcrt.exe`；中间文件放在 `work\x64\` 和 `work\x86-msvcrt\`。x64 使用 LLVM Clang/LLD 与 `/MD`，x86 使用 LLVM Clang GNU 目标和 GNU ld，并链接系统 `msvcrt.dll`。`/EHs-c-` 关闭 x64 语言级 C++ 异常；x64 系统栈展开元数据仍保留。
 
 构建后可运行隐藏冒烟测试，不会显示播放器窗口：
 
 ```powershell
-.\tools\smoke_test.ps1 -Executable .\dist\V1.1.6\FastVideoPlayer.exe
+.\tools\smoke_test.ps1 -Executable .\dist\V1.1.7\FastVideoPlayer.exe
 ```
 
 如果项目目录下存在 `4test\` MP4 样片，冒烟测试会静音播放并切换样片，再检查窗口/全屏布局；否则检查媒体与图形组件初始化。
