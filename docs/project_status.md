@@ -1,18 +1,26 @@
 # 项目状态
 
-版本：V1.1.2
+版本：V1.1.3
 
 日期：2026-12-10
 
 ## 当前版本
 
-FastVideoPlayer V1.1.2 是基于纯 C、Win32、Media Foundation `IMFMediaEngine` 和 D3D11/DXGI/DirectComposition 的 MP4 播放器。支持工作目录媒体清单、自动联播、随机播放、试播模式、快捷键控制、删除视频、窗口/全屏切换、无底色透明媒体信息叠层，以及窗口模式右侧隐藏列表和随视频比例调整的完整画面显示。
+FastVideoPlayer V1.1.3 是基于纯 C、Win32、Media Foundation `IMFMediaEngine` 和 D3D11/DXGI/DirectComposition 的 MP4 播放器。支持工作目录媒体清单、自动联播、随机播放、试播模式、快捷键控制、删除视频、窗口/全屏切换、无底色透明媒体信息叠层，以及窗口模式右侧隐藏列表和随视频比例调整的完整画面显示。默认静音，方向键每步调节 2.5%；切换视频时尽量保留旧画面至新视频首帧就绪。
+
+## 2026-12-10 静音、细调音量与切换画面
+
+- 默认音量为 0%；上下方向键每次调节 2.5%，音量提示显示一位小数。
+- 切换视频时保留原 DirectComposition 内容；新视频加载元数据后延后启动播放，收到首帧就绪事件后才更新合成画面。新源启动延后到独立窗口消息处理，避免在媒体通知处理路径上启动播放。
+- 构建：`build\build.bat` 成功，x64 Clang/LLD 和 x86 GNU ld 产物输出到 `dist\V1.1.3\`。
+- 无头冒烟：x64/x86 播放切换及两个架构的选中文件路径均通过；一次并行执行的 x64 测试超时，单独重跑通过。未做可见窗口实测，切换时是否完全消除灰画面仍待用户验证。
+- 无头测试增加引擎初始音量为 0 的断言；`git diff --check` 通过。
 
 ## 构建与验证
 
-- 构建命令：`build\build.bat`；V1.1.2 正式输出：`dist\V1.1.2\FastVideoPlayer.exe`（x64）和 `dist\V1.1.2\FastVideoPlayer-x86-msvcrt.exe`（x86）。V1.1 与 V1.1.1 原目录保留。
+- 构建命令：`build\build.bat`；V1.1.3 正式输出：`dist\V1.1.3\FastVideoPlayer.exe`（x64）和 `dist\V1.1.3\FastVideoPlayer-x86-msvcrt.exe`（x86）。旧版本目录保留。
 - 工具链：Visual Studio 2022 Build Tools x64，MSVC 14.44.35207，Windows SDK 10.0.26100.0。
-- 无头测试：`.\tools\smoke_test.ps1 -Executable .\dist\V1.1.2\FastVideoPlayer.exe`。
+- 无头测试：`.\tools\smoke_test.ps1 -Executable .\dist\V1.1.3\FastVideoPlayer.exe`。
 - V1.0.0 使用 `4test` 样片验证了隐藏启动、媒体元数据/交换链更新、静音播放时切换视频和窗口/全屏往返；测试退出码为 0。
 - V1.0.1 使用 `4test` 样片完成更新后的无头冒烟测试，包含快速全屏/窗口往返、视频切换和窗口画面比例调整。
 - V1.1 更新了 x86 运行库组合、选中文件路径测试和快速全屏切换请求合并；构建及多次无头回归通过。

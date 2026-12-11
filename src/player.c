@@ -152,6 +152,7 @@ static void DCompRelease(DCompUnknown *object) {
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 #define WM_APP_SURFACE_READY (WM_APP + 2)
 #define WM_APP_DCOMP_REFRESH (WM_APP + 3)
+#define WM_APP_START_HELD_SOURCE (WM_APP + 4)
 
 typedef struct NotifyObject {
     IMFMediaEngineNotify iface;
@@ -185,6 +186,8 @@ static DCompUnknown *g_dcompDevice, *g_dcompTarget, *g_dcompRoot, *g_mediaVisual
 static IUnknown *g_dcompSurface;
 static DCompUnknown *g_infoVisual, *g_infoSurface;
 static BOOL g_dcompReady, g_windowlessEnabled, g_visualPlaybackReady, g_playWhenVisualReady;
+static BOOL g_holdOldSurfaceUntilFirstFrame;
+static BOOL g_heldSourceStarted;
 static WCHAR g_files[MAX_FILES][MAX_PATH];
 static WCHAR g_playlistDir[MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
@@ -213,7 +216,7 @@ static double g_videoAspect = 0.0;
 static LONG_PTR g_windowStyle;
 static LONG_PTR g_windowExStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
-static double g_volume = 0.7;
+static double g_volume = 0.0;
 
 static HRESULT DrawInfoOverlay(void);
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending);
@@ -867,7 +870,7 @@ static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     SurfaceUpdateRequest *request;
     RECT dest;
     HRESULT hr;
-    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable) return;
+    if (!g_dcompReady || !g_engine || !g_mediaMetadataAvailable || g_holdOldSurfaceUntilFirstFrame) return;
     if (metadataPending) g_surfaceMetadataPending = TRUE;
     GetClientRect(g_video, &dest);
     if (dest.right <= 0) dest.right = 640;
@@ -1009,6 +1012,8 @@ static void PlayAt(UINT index) {
     KillTimer(g_main, TIMER_PREVIEW);
     g_playWhenVisualReady = FALSE;
     g_visualPlaybackReady = FALSE;
+    g_holdOldSurfaceUntilFirstFrame = g_dcompReady && g_dcompSurface != NULL;
+    g_heldSourceStarted = FALSE;
     g_mediaMetadataAvailable = FALSE;
     g_surfaceMetadataPending = FALSE;
     g_surfaceUpdateAgain = FALSE;
@@ -1016,26 +1021,30 @@ static void PlayAt(UINT index) {
     ++g_surfaceGeneration;
     if (g_current != (UINT)-1) {
         IMFMediaEngine_Pause(g_engine);
-        if (FAILED(DetachDCompVideoSurface()))
+        if (!g_holdOldSurfaceUntilFirstFrame && FAILED(DetachDCompVideoSurface()))
             SetStatus(L"旧视频画面尚未释放，将在新画面就绪后替换");
     }
     g_current = index;
     g_videoAspect = 0.0;
     if (g_list) SendMessageW(g_list, LB_SETCURSEL, index, 0);
     if (FAILED(UrlCreateFromPathW(g_files[index], uri, &uriChars, 0))) {
+        g_holdOldSurfaceUntilFirstFrame = FALSE;
+        DetachDCompVideoSurface();
         SetStatus(L"无法打开此文件路径");
         return;
     }
+    IMFMediaEngine_SetVolume(g_engine, g_muted ? 0.0 : g_volume);
     hr = IMFMediaEngine_SetSource(g_engine, uri);
     if (SUCCEEDED(hr) && g_dcompReady) {
         g_playWhenVisualReady = TRUE;
         g_visualPlaybackReady = FALSE;
     } else if (SUCCEEDED(hr)) hr = IMFMediaEngine_Play(g_engine);
     if (FAILED(hr)) {
+        g_holdOldSurfaceUntilFirstFrame = FALSE;
+        DetachDCompVideoSurface();
         SetStatus(L"播放失败：请检查文件编码或系统解码器");
         return;
     }
-    IMFMediaEngine_SetVolume(g_engine, g_muted ? 0.0 : g_volume);
     ArmPreviewTimer();
     {
         WCHAR msg[MAX_PATH + 80];
@@ -1117,14 +1126,14 @@ static void SeekBy(double delta) {
     IMFMediaEngine_SetCurrentTime(g_engine, now);
 }
 
-static void AdjustVolume(int delta) {
+static void AdjustVolume(double deltaPercent) {
     WCHAR msg[64];
-    g_volume += delta / 100.0;
+    g_volume += deltaPercent / 100.0;
     if (g_volume < 0.0) g_volume = 0.0;
     if (g_volume > 1.0) g_volume = 1.0;
     g_muted = FALSE;
     if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
-    _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"音量 %d%%", (int)(g_volume * 100.0 + 0.5));
+    _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"音量 %.1f%%", g_volume * 100.0);
     SetStatus(msg);
 }
 
@@ -1149,6 +1158,8 @@ static void DeleteSelectedVideo(void) {
     if (wasCurrent && g_engine) {
         KillTimer(g_main, TIMER_PREVIEW);
         IMFMediaEngine_Pause(g_engine);
+        g_holdOldSurfaceUntilFirstFrame = FALSE;
+        DetachDCompVideoSurface();
         IMFMediaEngine_SetSource(g_engine, L"");
     }
     if (!DeleteFileW(path)) {
@@ -1327,12 +1338,22 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             NextVideo();
         }
         else if (wParam == MF_MEDIA_ENGINE_EVENT_ERROR) {
+            if (g_holdOldSurfaceUntilFirstFrame) {
+                g_holdOldSurfaceUntilFirstFrame = FALSE;
+                DetachDCompVideoSurface();
+            }
             SetStatus(L"视频解码失败或格式不受支持");
             if (g_headlessSmokeTest) { g_smokeExitCode = 33; DestroyWindow(hwnd); }
         }
         else if (wParam == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) {
             if (IMFMediaEngine_GetReadyState(g_engine) < MF_MEDIA_ENGINE_READY_HAVE_METADATA) return 0;
             g_mediaMetadataAvailable = TRUE;
+            if (g_dcompReady && g_holdOldSurfaceUntilFirstFrame) {
+                /* Start after the metadata notification has fully unwound. */
+                if (!g_heldSourceStarted)
+                    PostMessageW(hwnd, WM_APP_START_HELD_SOURCE, 0, 0);
+                return 0;
+            }
             if (g_dcompReady && lParam == 0) {
                 RequestDCompVideoSurfaceUpdate(TRUE);
                 return 0;
@@ -1355,6 +1376,12 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 g_playWhenVisualReady = FALSE;
                 if (FAILED(videoHr)) g_smokeExitCode = 31;
                 else if (g_smokePhase == 0) {
+                    double initialVolume = IMFMediaEngine_GetVolume(g_engine);
+                    if (initialVolume > 0.000001) {
+                        g_smokeExitCode = 37;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
                     if (FAILED(IMFMediaEngine_Play(g_engine))) {
                         g_smokeExitCode = 36;
                         DestroyWindow(hwnd);
@@ -1380,7 +1407,26 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     if (FAILED(IMFMediaEngine_Play(g_engine))) SetStatus(L"视频开始播放失败");
             }
             if (g_infoVisible) UpdateMediaInfo();
+        } else if (wParam == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY &&
+                   g_holdOldSurfaceUntilFirstFrame && g_mediaMetadataAvailable) {
+            g_holdOldSurfaceUntilFirstFrame = FALSE;
+            RequestDCompVideoSurfaceUpdate(TRUE);
         } else if (g_infoVisible && wParam == MF_MEDIA_ENGINE_EVENT_LOADEDDATA) UpdateMediaInfo();
+        return 0;
+    case WM_APP_START_HELD_SOURCE:
+        if (g_holdOldSurfaceUntilFirstFrame && !g_heldSourceStarted) {
+            g_heldSourceStarted = TRUE;
+            g_playWhenVisualReady = FALSE;
+            if (FAILED(IMFMediaEngine_Play(g_engine))) {
+                g_holdOldSurfaceUntilFirstFrame = FALSE;
+                DetachDCompVideoSurface();
+                SetStatus(L"新视频启动失败");
+                if (g_headlessSmokeTest) {
+                    g_smokeExitCode = 36;
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
         return 0;
     case WM_APP_SURFACE_READY: {
         SurfaceUpdateRequest *request = (SurfaceUpdateRequest *)lParam;
@@ -1515,7 +1561,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             }
         }
         if (g_fileCount) {
-            g_volume = 0.0;
             PlayAt(0);
             SetTimer(hwnd, TIMER_SMOKE, 15000, NULL);
         } else {
@@ -1561,8 +1606,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             case '9': case VK_NUMPAD9: SetPreviewMode(5); continue;
             case VK_LEFT: SeekBy(-SEEK_SECONDS); continue;
             case VK_RIGHT: SeekBy(SEEK_SECONDS); continue;
-            case VK_UP: AdjustVolume(5); continue;
-            case VK_DOWN: AdjustVolume(-5); continue;
+            case VK_UP: AdjustVolume(2.5); continue;
+            case VK_DOWN: AdjustVolume(-2.5); continue;
             case VK_DELETE:
                 if (GetKeyState(VK_SHIFT) & 0x8000) DeleteSelectedVideo();
                 continue;
