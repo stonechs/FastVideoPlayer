@@ -1,22 +1,24 @@
 # 项目状态
 
-版本：V1.1.1
+版本：V1.1.2
 
 日期：2026-12-10
 
 ## 当前版本
 
-FastVideoPlayer V1.1.1 是基于纯 C、Win32、Media Foundation `IMFMediaEngine` 和 D3D11/DXGI/DirectComposition 的 MP4 播放器。支持工作目录媒体清单、自动联播、随机播放、试播模式、快捷键控制、删除视频、窗口/全屏切换、无底色透明媒体信息叠层，以及窗口模式右侧隐藏列表和随视频比例调整的完整画面显示。
+FastVideoPlayer V1.1.2 是基于纯 C、Win32、Media Foundation `IMFMediaEngine` 和 D3D11/DXGI/DirectComposition 的 MP4 播放器。支持工作目录媒体清单、自动联播、随机播放、试播模式、快捷键控制、删除视频、窗口/全屏切换、无底色透明媒体信息叠层，以及窗口模式右侧隐藏列表和随视频比例调整的完整画面显示。
 
 ## 构建与验证
 
-- 构建命令：`build\build.bat`；V1.1.1 正式输出：`dist\V1.1.1\FastVideoPlayer.exe`（x64）和 `dist\V1.1.1\FastVideoPlayer-x86-msvcrt.exe`（x86）。V1.1 原目录保留。
+- 构建命令：`build\build.bat`；V1.1.2 正式输出：`dist\V1.1.2\FastVideoPlayer.exe`（x64）和 `dist\V1.1.2\FastVideoPlayer-x86-msvcrt.exe`（x86）。V1.1 与 V1.1.1 原目录保留。
 - 工具链：Visual Studio 2022 Build Tools x64，MSVC 14.44.35207，Windows SDK 10.0.26100.0。
-- 无头测试：`.\tools\smoke_test.ps1 -Executable .\dist\V1.1.1\FastVideoPlayer.exe`。
+- 无头测试：`.\tools\smoke_test.ps1 -Executable .\dist\V1.1.2\FastVideoPlayer.exe`。
 - V1.0.0 使用 `4test` 样片验证了隐藏启动、媒体元数据/交换链更新、静音播放时切换视频和窗口/全屏往返；测试退出码为 0。
 - V1.0.1 使用 `4test` 样片完成更新后的无头冒烟测试，包含快速全屏/窗口往返、视频切换和窗口画面比例调整。
 - V1.1 更新了 x86 运行库组合、选中文件路径测试和快速全屏切换请求合并；构建及多次无头回归通过。
-- V1.1.1 将 Media Engine 视频表面更新移到 MF 工作队列；正式构建成功，x64 快速切换与 x86 选中文件无头冒烟各连续 3 次通过。桌面实机快速切换仍待用户复测。
+- V1.1.1 将 Media Engine 视频表面更新移到 MF 工作队列；V1.1.2 改用 MTA 和 MF 多线程队列。用户实机反馈快速切换卡死已极难触发；无头回归中 x86 选中文件 6/6 通过，x64 快速切换 22 次中 2 次超时。仍需继续观察，V1.1.2 改动尚未提交。
+- 根据用户反馈，撤回 `WaitForCommitCompletion` / `DwmFlush` 逐项等待方案。全屏首次切换立即执行，切换后进入 300 ms 冷却期；冷却期间合并后续目标。窗口布局完成后立即投递 DirectComposition 表面刷新。MTA 与 MF 多线程队列修复保留。
+- 修正为首次切换立即执行后，x64/x86 快速切换和选中文件路径无头测试均通过；未打开可见窗口，交由用户实机测试。
 - 实际屏幕上的启动直入全屏、透明信息叠层和全屏尺寸由用户确认。
 
 ## 未验证事项

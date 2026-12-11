@@ -145,13 +145,13 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_PREVIEW 1
 #define TIMER_SMOKE 2
 #define TIMER_SMOKE_SWITCH 3
-#define TIMER_DCOMP_REFRESH 4
-#define TIMER_FULLSCREEN_REQUEST 5
+#define TIMER_FULLSCREEN_COOLDOWN 5
 #define TIMER_SMOKE_FULLSCREEN 6
-#define FULLSCREEN_REQUEST_DELAY_MS 80
+#define FULLSCREEN_COOLDOWN_MS 300
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 #define WM_APP_SURFACE_READY (WM_APP + 2)
+#define WM_APP_DCOMP_REFRESH (WM_APP + 3)
 
 typedef struct NotifyObject {
     IMFMediaEngineNotify iface;
@@ -193,6 +193,7 @@ static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
 static BOOL g_fullscreenTransition = FALSE;
 static BOOL g_fullscreenRequestPending = FALSE;
 static BOOL g_requestedFullscreen = FALSE;
+static BOOL g_fullscreenCooldownActive = FALSE;
 static BOOL g_dcompRefreshScheduled = FALSE;
 static BOOL g_surfaceUpdateInFlight = FALSE;
 static BOOL g_surfaceUpdateAgain = FALSE;
@@ -564,7 +565,7 @@ static void LayoutChildren(void) {
 
 static void ScheduleDCompRefresh(void) {
     if (!g_main || !g_dcompReady || g_dcompRefreshScheduled) return;
-    g_dcompRefreshScheduled = SetTimer(g_main, TIMER_DCOMP_REFRESH, 100, NULL) != 0;
+    g_dcompRefreshScheduled = PostMessageW(g_main, WM_APP_DCOMP_REFRESH, 0, 0) != 0;
 }
 
 static void TogglePlaylist(void) {
@@ -641,14 +642,18 @@ static void ToggleFullscreen(void) {
 
 static void QueueFullscreenToggle(void) {
     if (!g_main) return;
+    if (!g_fullscreenCooldownActive) {
+        ToggleFullscreen();
+        g_requestedFullscreen = g_fullscreen;
+        g_fullscreenRequestPending = FALSE;
+        g_fullscreenCooldownActive = TRUE;
+        if (!SetTimer(g_main, TIMER_FULLSCREEN_COOLDOWN, FULLSCREEN_COOLDOWN_MS, NULL))
+            g_fullscreenCooldownActive = FALSE;
+        return;
+    }
     if (!g_fullscreenRequestPending) g_requestedFullscreen = g_fullscreen;
     g_requestedFullscreen = !g_requestedFullscreen;
-    g_fullscreenRequestPending = TRUE;
-    KillTimer(g_main, TIMER_FULLSCREEN_REQUEST);
-    if (!SetTimer(g_main, TIMER_FULLSCREEN_REQUEST, FULLSCREEN_REQUEST_DELAY_MS, NULL)) {
-        g_fullscreenRequestPending = FALSE;
-        if (g_fullscreen != g_requestedFullscreen) ToggleFullscreen();
-    }
+    g_fullscreenRequestPending = (g_requestedFullscreen != g_fullscreen);
 }
 
 static void RefreshPlaylist(const WCHAR *directory) {
@@ -891,7 +896,7 @@ static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     request->dest = dest;
     request->generation = g_surfaceGeneration;
     g_surfaceUpdateInFlight = TRUE;
-    hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &g_surfaceCallback, (IUnknown *)request);
+    hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, &g_surfaceCallback, (IUnknown *)request);
     SurfaceRequest_Release((IUnknown *)request);
     if (FAILED(hr)) {
         g_surfaceUpdateInFlight = FALSE;
@@ -1254,10 +1259,20 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_TIMER:
-        if (wParam == TIMER_FULLSCREEN_REQUEST) {
-            KillTimer(hwnd, TIMER_FULLSCREEN_REQUEST);
-            g_fullscreenRequestPending = FALSE;
-            if (g_fullscreen != g_requestedFullscreen) ToggleFullscreen();
+        if (wParam == TIMER_FULLSCREEN_COOLDOWN) {
+            KillTimer(hwnd, TIMER_FULLSCREEN_COOLDOWN);
+            g_fullscreenCooldownActive = FALSE;
+            if (g_fullscreenRequestPending && g_fullscreen != g_requestedFullscreen) {
+                g_fullscreenRequestPending = FALSE;
+                ToggleFullscreen();
+                g_requestedFullscreen = g_fullscreen;
+                g_fullscreenCooldownActive = TRUE;
+                if (!SetTimer(hwnd, TIMER_FULLSCREEN_COOLDOWN, FULLSCREEN_COOLDOWN_MS, NULL))
+                    g_fullscreenCooldownActive = FALSE;
+            } else {
+                g_fullscreenRequestPending = FALSE;
+                g_requestedFullscreen = g_fullscreen;
+            }
             return 0;
         }
         if (wParam == TIMER_SMOKE_FULLSCREEN) {
@@ -1270,7 +1285,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 }
                 g_smokePhase = 4;
                 for (UINT i = 0; i < 15; ++i) QueueFullscreenToggle();
-                SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 300, NULL);
+                SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 1000, NULL);
             } else if (g_smokePhase == 4) {
                 if (g_fullscreen || g_fullscreenRequestPending) {
                     if (!g_smokeExitCode) g_smokeExitCode = 44;
@@ -1279,17 +1294,6 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 KillTimer(hwnd, TIMER_SMOKE_SWITCH);
                 DestroyWindow(hwnd);
             }
-            return 0;
-        }
-        if (wParam == TIMER_DCOMP_REFRESH) {
-            KillTimer(hwnd, TIMER_DCOMP_REFRESH);
-            g_dcompRefreshScheduled = FALSE;
-            if (g_fullscreenRequestPending) {
-                ScheduleDCompRefresh();
-                return 0;
-            }
-            if (g_infoVisual) DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
-            if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
             return 0;
         }
         if (wParam == TIMER_SMOKE) {
@@ -1362,7 +1366,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 } else if (g_smokePhase == 2) {
                     g_smokePhase = 3;
                     for (UINT i = 0; i < 17; ++i) QueueFullscreenToggle();
-                    SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 300, NULL);
+                    SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 1000, NULL);
                     return 0;
                 }
                 if (g_smokePhase != 3 && g_smokeExitCode == 0) return 0;
@@ -1400,20 +1404,26 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (FAILED(updateHr)) {
             SetStatus(L"切换显示模式后无法更新视频表面");
             if (g_headlessSmokeTest && !g_smokeExitCode) g_smokeExitCode = 32;
+            DCompCommit(g_dcompDevice);
         }
         metadataPending = g_surfaceMetadataPending;
         g_surfaceMetadataPending = FALSE;
         if (metadataPending) PostMessageW(hwnd, WM_APP_MEDIA_EVENT, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 1);
         return 0;
     }
+    case WM_APP_DCOMP_REFRESH:
+        g_dcompRefreshScheduled = FALSE;
+        if (g_infoVisual) DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
+        if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
+        return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_PREVIEW);
         KillTimer(hwnd, TIMER_SMOKE);
         KillTimer(hwnd, TIMER_SMOKE_SWITCH);
-        KillTimer(hwnd, TIMER_DCOMP_REFRESH);
-        KillTimer(hwnd, TIMER_FULLSCREEN_REQUEST);
+        KillTimer(hwnd, TIMER_FULLSCREEN_COOLDOWN);
         KillTimer(hwnd, TIMER_SMOKE_FULLSCREEN);
         g_fullscreenRequestPending = FALSE;
+        g_fullscreenCooldownActive = FALSE;
         g_dcompRefreshScheduled = FALSE;
         if (g_infoPanel) { DestroyWindow(g_infoPanel); g_infoPanel = NULL; }
         if (g_engine) {
@@ -1453,7 +1463,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     (void)previous; (void)showCommand;
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
     g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
-    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) return 1;
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     if (FAILED(hr)) { CoUninitialize(); return 2; }
