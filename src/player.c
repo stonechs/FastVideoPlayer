@@ -803,6 +803,22 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
     return hr;
 }
 
+static void EnsureFullscreenLayout(void) {
+    MONITORINFO mi;
+    RECT current;
+    if (!g_fullscreen || !g_main) return;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi) ||
+        !GetWindowRect(g_main, &current)) return;
+    if (current.left != mi.rcMonitor.left || current.top != mi.rcMonitor.top ||
+        current.right != mi.rcMonitor.right || current.bottom != mi.rcMonitor.bottom) {
+        SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SWP_FRAMECHANGED | (g_headlessSmokeTest ? SWP_NOACTIVATE : SWP_SHOWWINDOW));
+        LayoutChildren();
+    }
+}
+
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     IMFMediaEngineEx *engineEx = NULL;
     HANDLE swapchain = NULL;
@@ -825,6 +841,7 @@ static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending) {
     if (SUCCEEDED(hr)) {
         if (aspectWidth && aspectHeight) g_videoAspect = (double)aspectWidth / (double)aspectHeight;
         hr = ApplyDCompVideoSurface(swapchain);
+        if (SUCCEEDED(hr)) EnsureFullscreenLayout();
     }
     g_surfaceUpdateResult = hr;
     if (FAILED(hr)) {
@@ -1221,6 +1238,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (g_smokePhase == 1 && g_current != (UINT)-1) {
                 UINT current = g_fileCount > 1 ? (g_current + 1) % g_fileCount : g_current;
                 g_smokePhase = 2;
+                ToggleFullscreen();
                 PlayAt(current);
                 if (!g_playWhenVisualReady) {
                     g_smokeExitCode = 35;
@@ -1295,6 +1313,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                     return 0;
                 } else if (g_smokePhase == 2) {
                     g_smokePhase = 3;
+                    if (g_fullscreen) QueueFullscreenToggle();
                     for (UINT i = 0; i < 17; ++i) QueueFullscreenToggle();
                     SetTimer(hwnd, TIMER_SMOKE_FULLSCREEN, 1000, NULL);
                     return 0;
