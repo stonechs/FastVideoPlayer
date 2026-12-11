@@ -14,6 +14,7 @@
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -33,6 +34,8 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
 
 typedef struct DCompUnknown { const void **lpVtbl; } DCompUnknown;
 static const GUID IID_IDCompositionDeviceLocal = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
@@ -43,6 +46,7 @@ static const GUID IID_IDXGISurface1Local = { 0x4ae63092, 0x6327, 0x4c1b, { 0x80,
 static const GUID IID_IDWriteFactoryLocal = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
 extern HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgiDevice, REFIID iid, void **device);
 extern HRESULT WINAPI DWriteCreateFactory(UINT32 factoryType, REFIID iid, IUnknown **factory);
+extern void WINAPI SHChangeNotify(LONG eventId, UINT flags, LPCVOID item1, LPCVOID item2);
 
 static HRESULT DWriteCreateTextFormat(IUnknown *factory, const WCHAR *family, void **format) {
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IUnknown *, const WCHAR *, IUnknown *, UINT32, UINT32, UINT32, FLOAT, const WCHAR *, void **);
@@ -153,6 +157,9 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_SMOKE 2
 #define TIMER_SMOKE_SWITCH 3
 #define TIMER_SMOKE_FULLSCREEN 6
+#define IDM_ASSOCIATE_VIDEO_FORMATS 4001
+#define SHCNE_ASSOCCHANGED 0x08000000L
+#define SHCNF_IDLIST 0x0000
 #define SEEK_SECONDS 10.0
 #define WM_APP_MEDIA_EVENT (WM_APP + 1)
 #define WM_APP_DCOMP_REFRESH (WM_APP + 3)
@@ -165,7 +172,7 @@ typedef struct NotifyObject {
 } NotifyObject;
 
 static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
-static WNDPROC g_videoOriginalProc;
+static WNDPROC g_videoOriginalProc, g_listOriginalProc;
 static HBRUSH g_infoBrush, g_listBrush;
 static IMFMediaEngine *g_engine;
 static ID2D1Factory *g_d2dFactory;
@@ -192,6 +199,8 @@ static HRESULT g_surfaceUpdateResult = S_OK;
 static BOOL g_playlistVisible = FALSE;
 static BOOL g_headlessSmokeTest = FALSE;
 static BOOL g_headlessSmokeSelect = FALSE;
+static BOOL g_headlessSmokeAssociation = FALSE;
+static WCHAR g_associatedFile[MAX_PATH];
 static int g_smokeExitCode = 0;
 static int g_smokePhase = 0;
 static BOOL g_infoVisible = FALSE;
@@ -212,6 +221,18 @@ static void ScheduleDCompRefresh(void);
 static void ToggleFullscreen(void);
 static void QueueFullscreenToggle(void);
 static void FitWindowToVideoAspect(int videoWidth, int panelWidth);
+static BOOL ParseLaunchVideoPath(PCWSTR commandLine, PWSTR path, size_t pathCount);
+static void ShowFileAssociationMenu(HWND owner, LPARAM location);
+static BOOL RegisterVideoFileTypes(void);
+
+static BOOL IsSupportedVideoPath(PCWSTR path) {
+    PCWSTR extension = PathFindExtensionW(path);
+    return extension && (
+        _wcsicmp(extension, L".mp4") == 0 ||
+        _wcsicmp(extension, L".mkv") == 0 ||
+        _wcsicmp(extension, L".mov") == 0 ||
+        _wcsicmp(extension, L".avi") == 0);
+}
 
 static void ConfigureWindowChrome(HWND hwnd) {
     BOOL darkMode = TRUE;
@@ -683,11 +704,12 @@ static void RefreshPlaylist(const WCHAR *directory) {
     if (g_list) SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
     if (directory && directory[0]) wcscpy_s(g_playlistDir, MAX_PATH, directory);
     else GetCurrentDirectoryW(MAX_PATH, g_playlistDir);
-    _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*.mp4", g_playlistDir);
+    _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*.*", g_playlistDir);
     find = FindFirstFileW(pattern, &fd);
     if (find != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && g_fileCount < MAX_FILES) {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                IsSupportedVideoPath(fd.cFileName) && g_fileCount < MAX_FILES) {
                 _snwprintf_s(g_files[g_fileCount], MAX_PATH, _TRUNCATE, L"%s\\%s", g_playlistDir, fd.cFileName);
                 ++g_fileCount;
             }
@@ -709,7 +731,7 @@ static void RefreshPlaylist(const WCHAR *directory) {
             SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)PathFindFileNameW(g_files[i]));
     }
     if (g_fileCount == 0) {
-        SetStatus(L"此目录没有 MP4 文件");
+        SetStatus(L"此目录没有 MP4、MKV、MOV 或 AVI 文件");
     } else {
         WCHAR msg[128];
         _snwprintf_s(msg, 128, _TRUNCATE, L"%u 个视频 · %s", g_fileCount, g_playlistDir);
@@ -1049,16 +1071,139 @@ static BOOL SelectAndPlay(const WCHAR *selected) {
     return FALSE;
 }
 
+static BOOL ParseLaunchVideoPath(PCWSTR commandLine, PWSTR path, size_t pathCount) {
+    PCWSTR start, end;
+    WCHAR fullPath[MAX_PATH];
+    DWORD length;
+    if (!commandLine || !path || pathCount < 2) return FALSE;
+    while (*commandLine == L' ' || *commandLine == L'\t') ++commandLine;
+    if (!*commandLine || *commandLine == L'-') return FALSE;
+    if (*commandLine == L'"') {
+        start = ++commandLine;
+        end = wcschr(start, L'"');
+        if (!end) return FALSE;
+    } else {
+        start = commandLine;
+        end = start;
+        while (*end && *end != L' ' && *end != L'\t') ++end;
+    }
+    if (end == start || (size_t)(end - start) >= pathCount) return FALSE;
+    wmemcpy(path, start, (size_t)(end - start));
+    path[end - start] = L'\0';
+    if (!IsSupportedVideoPath(path)) return FALSE;
+    length = GetFullPathNameW(path, MAX_PATH, fullPath, NULL);
+    if (!length || length >= MAX_PATH) return FALSE;
+    return wcscpy_s(path, pathCount, fullPath) == 0;
+}
+
+static BOOL SetUserRegistryString(PCWSTR keyPath, PCWSTR valueName, PCWSTR value) {
+    HKEY key = NULL;
+    DWORD bytes = (DWORD)((wcslen(value) + 1) * sizeof(WCHAR));
+    LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, keyPath, 0, NULL, 0,
+        KEY_SET_VALUE, NULL, &key, NULL);
+    if (result != ERROR_SUCCESS) return FALSE;
+    result = RegSetValueExW(key, valueName, 0, REG_SZ, (const BYTE *)value, bytes);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
+static BOOL AddOpenWithProgId(PCWSTR extension, PCWSTR progId) {
+    WCHAR keyPath[96];
+    HKEY key = NULL;
+    LONG result;
+    _snwprintf_s(keyPath, _countof(keyPath), _TRUNCATE,
+        L"Software\\Classes\\%s\\OpenWithProgids", extension);
+    result = RegCreateKeyExW(HKEY_CURRENT_USER, keyPath, 0, NULL, 0,
+        KEY_SET_VALUE, NULL, &key, NULL);
+    if (result != ERROR_SUCCESS) return FALSE;
+    result = RegSetValueExW(key, progId, 0, REG_NONE, NULL, 0);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
+static BOOL RegisterVideoFileTypes(void) {
+    static const WCHAR *extensions[] = { L".mp4", L".mkv", L".mov", L".avi" };
+    WCHAR executable[MAX_PATH], progId[96], keyPath[256];
+    WCHAR iconPath[MAX_PATH + 16], openCommand[MAX_PATH * 2 + 32];
+    DWORD length = GetModuleFileNameW(NULL, executable, _countof(executable));
+    if (!length || length >= _countof(executable)) return FALSE;
+    _snwprintf_s(iconPath, _countof(iconPath), _TRUNCATE, L"\"%s\",0", executable);
+    _snwprintf_s(openCommand, _countof(openCommand), _TRUNCATE, L"\"%s\" \"%%1\"", executable);
+    if (!SetUserRegistryString(L"Software\\RegisteredApplications", APP_NAME,
+            L"Software\\FastVideoPlayer\\Capabilities") ||
+        !SetUserRegistryString(L"Software\\FastVideoPlayer\\Capabilities", L"ApplicationName", APP_NAME) ||
+        !SetUserRegistryString(L"Software\\FastVideoPlayer\\Capabilities", L"ApplicationDescription",
+            L"极简视频播放器，支持 MP4、MKV、MOV 和 AVI 文件") ||
+        !SetUserRegistryString(L"Software\\Classes\\Applications\\FastVideoPlayer.exe\\DefaultIcon",
+            NULL, iconPath) ||
+        !SetUserRegistryString(L"Software\\Classes\\Applications\\FastVideoPlayer.exe\\shell\\open\\command",
+            NULL, openCommand)) return FALSE;
+
+    for (UINT i = 0; i < _countof(extensions); ++i) {
+        _snwprintf_s(progId, _countof(progId), _TRUNCATE, L"FastVideoPlayer%s", extensions[i]);
+        _snwprintf_s(keyPath, _countof(keyPath), _TRUNCATE, L"Software\\Classes\\%s", progId);
+        if (!SetUserRegistryString(keyPath, NULL, L"FastVideoPlayer 视频文件") ||
+            !SetUserRegistryString(keyPath, L"FriendlyTypeName", L"FastVideoPlayer 视频文件")) return FALSE;
+        _snwprintf_s(keyPath, _countof(keyPath), _TRUNCATE, L"Software\\Classes\\%s\\DefaultIcon", progId);
+        if (!SetUserRegistryString(keyPath, NULL, iconPath)) return FALSE;
+        _snwprintf_s(keyPath, _countof(keyPath), _TRUNCATE, L"Software\\Classes\\%s\\shell\\open\\command", progId);
+        if (!SetUserRegistryString(keyPath, NULL, openCommand) ||
+            !AddOpenWithProgId(extensions[i], progId) ||
+            !SetUserRegistryString(L"Software\\FastVideoPlayer\\Capabilities\\FileAssociations",
+                extensions[i], progId) ||
+            !SetUserRegistryString(L"Software\\Classes\\Applications\\FastVideoPlayer.exe\\SupportedTypes",
+                extensions[i], L"")) return FALSE;
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    return TRUE;
+}
+
+static void ShowFileAssociationMenu(HWND owner, LPARAM location) {
+    HMENU menu = CreatePopupMenu();
+    POINT point;
+    UINT command;
+    HINSTANCE launched;
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, IDM_ASSOCIATE_VIDEO_FORMATS,
+        L"设置 MP4、MKV、MOV、AVI 默认程序…");
+    if (GET_X_LPARAM(location) == -1 && GET_Y_LPARAM(location) == -1) {
+        GetCursorPos(&point);
+    } else {
+        point.x = GET_X_LPARAM(location);
+        point.y = GET_Y_LPARAM(location);
+    }
+    command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        point.x, point.y, 0, owner, NULL);
+    DestroyMenu(menu);
+    if (command != IDM_ASSOCIATE_VIDEO_FORMATS) return;
+    if (!RegisterVideoFileTypes()) {
+        MessageBoxW(owner, L"注册视频文件关联失败。", APP_NAME, MB_ICONERROR | MB_OK);
+        return;
+    }
+    launched = ShellExecuteW(owner, L"open",
+        L"ms-settings:defaultapps?registeredAppUser=FastVideoPlayer", NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)launched <= 32) {
+        launched = ShellExecuteW(owner, L"open", L"ms-settings:defaultapps", NULL, NULL, SW_SHOWNORMAL);
+    }
+    if ((INT_PTR)launched <= 32) {
+        MessageBoxW(owner,
+            L"已登记 MP4、MKV、MOV、AVI 格式。请到 Windows 设置的“默认应用”中选择 FastVideoPlayer。",
+            APP_NAME, MB_ICONINFORMATION | MB_OK);
+    } else {
+        SetStatus(L"已登记四种视频格式，请在 Windows 默认应用设置中确认");
+    }
+}
+
 static void OpenFileSelection(void) {
     OPENFILENAMEW ofn = { 0 };
     WCHAR selected[MAX_PATH] = L"";
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_main;
-    ofn.lpstrFilter = L"MP4 视频 (*.mp4)\0*.mp4\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFilter = L"视频文件 (*.mp4;*.mkv;*.mov;*.avi)\0*.mp4;*.mkv;*.mov;*.avi\0所有文件 (*.*)\0*.*\0\0";
     ofn.lpstrFile = selected;
     ofn.nMaxFile = _countof(selected);
     ofn.lpstrInitialDir = g_playlistDir[0] ? g_playlistDir : NULL;
-    ofn.lpstrTitle = L"选择 MP4 视频";
+    ofn.lpstrTitle = L"选择视频文件";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return;
     SelectAndPlay(selected);
@@ -1093,12 +1238,24 @@ static void AdjustVolume(double deltaPercent) {
 }
 
 static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_CONTEXTMENU) {
+        ShowFileAssociationMenu(g_main, lParam);
+        return 0;
+    }
     if (message == WM_CTLCOLORSTATIC && (HWND)lParam == g_infoPanel) {
         SetTextColor((HDC)wParam, RGB(245, 245, 245));
         SetBkColor((HDC)wParam, RGB(18, 18, 18));
         return (LRESULT)g_infoBrush;
     }
     return CallWindowProcW(g_videoOriginalProc, hwnd, message, wParam, lParam);
+}
+
+static LRESULT CALLBACK ListWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_CONTEXTMENU) {
+        ShowFileAssociationMenu(g_main, lParam);
+        return 0;
+    }
+    return CallWindowProcW(g_listOriginalProc, hwnd, message, wParam, lParam);
 }
 
 static void DeleteSelectedVideo(void) {
@@ -1128,7 +1285,7 @@ static void DeleteSelectedVideo(void) {
         UINT next = target < g_fileCount ? target : g_fileCount - 1;
         PlayAt(next);
     } else {
-        SetStatus(L"视频已删除；当前目录已没有 MP4 文件");
+        SetStatus(L"视频已删除；当前目录已没有支持的视频文件");
     }
     if (!wasCurrent && g_fileCount) {
         WCHAR msg[MAX_PATH + 32];
@@ -1139,6 +1296,9 @@ static void DeleteSelectedVideo(void) {
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_CONTEXTMENU:
+        ShowFileAssociationMenu(hwnd, lParam);
+        return 0;
     case WM_CTLCOLORLISTBOX:
         if ((HWND)lParam == g_list) {
             SetTextColor((HDC)wParam, RGB(240, 240, 240));
@@ -1164,6 +1324,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_list = CreateWindowExW(0, L"LISTBOX", NULL,
             WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
             0, 8, 280, 300, hwnd, (HMENU)101, GetModuleHandleW(NULL), NULL);
+        if (g_list) g_listOriginalProc = (WNDPROC)SetWindowLongPtrW(g_list, GWLP_WNDPROC, (LONG_PTR)ListWindowProc);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
             0, 1, 280, 24, hwnd, (HMENU)102, GetModuleHandleW(NULL), NULL);
         RefreshPlaylist(NULL);
@@ -1426,9 +1587,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     HWND hwnd;
     MSG msg;
     HRESULT hr;
+    BOOL smokeFileSelected = FALSE;
     (void)previous; (void)showCommand;
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
     g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
+    g_headlessSmokeAssociation = commandLine && wcsstr(commandLine, L"--smoke-association") != NULL;
+    ParseLaunchVideoPath(commandLine, g_associatedFile, _countof(g_associatedFile));
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) return 1;
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -1468,12 +1632,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             DestroyWindow(hwnd);
             return g_smokeExitCode;
         }
-        if (!g_fileCount) {
+        if (g_headlessSmokeAssociation) {
+            if (!g_associatedFile[0] || !SelectAndPlay(g_associatedFile) ||
+                g_current >= g_fileCount || _wcsicmp(g_files[g_current], g_associatedFile) != 0 ||
+                (g_fileCount > 1 && g_current == 0)) {
+                g_smokeExitCode = 42;
+                DestroyWindow(hwnd);
+                return g_smokeExitCode;
+            }
+            smokeFileSelected = TRUE;
+        } else if (!g_fileCount) {
             g_smokeExitCode = 41;
             DestroyWindow(hwnd);
             return g_smokeExitCode;
-        }
-        if (g_headlessSmokeSelect) {
+        } else if (g_headlessSmokeSelect) {
             WCHAR selected[MAX_PATH];
             wcscpy_s(selected, MAX_PATH, g_files[0]);
             if (!SelectAndPlay(selected) || g_current != 0) {
@@ -1481,9 +1653,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
                 DestroyWindow(hwnd);
                 return g_smokeExitCode;
             }
+            smokeFileSelected = TRUE;
         }
         if (g_fileCount) {
-            PlayAt(0);
+            if (!smokeFileSelected) PlayAt(0);
             SetTimer(hwnd, TIMER_SMOKE, 15000, NULL);
         } else {
             DestroyWindow(hwnd);
@@ -1495,13 +1668,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
             28, 28, 580, 132, g_video, (HMENU)103, GetModuleHandleW(NULL), NULL);
         g_infoBrush = CreateSolidBrush(RGB(18, 18, 18));
     }
-    if (!g_headlessSmokeTest && g_fileCount) {
+    if (!g_headlessSmokeTest && g_associatedFile[0]) {
+        if (SelectAndPlay(g_associatedFile)) ToggleFullscreen();
+        else {
+            ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            SetStatus(L"无法找到关联启动时指定的视频文件");
+        }
+    } else if (!g_headlessSmokeTest && g_fileCount) {
         PlayAt(0);
         ToggleFullscreen();
     } else if (!g_headlessSmokeTest) {
         ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         UpdateWindow(hwnd);
-        SetStatus(L"当前工作目录没有 MP4，请选择一个视频");
+        SetStatus(L"当前工作目录没有支持的视频，请选择一个视频");
         OpenFileSelection();
         if (g_current != (UINT)-1) ToggleFullscreen();
     }
