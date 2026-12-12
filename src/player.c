@@ -180,6 +180,7 @@ typedef struct NotifyObject {
 static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
 static BOOL g_controlsVisible = FALSE, g_draggingSeek = FALSE;
 static BOOL g_draggingVolume = FALSE, g_overlayVisualVisible = FALSE;
+static BOOL g_controlsFromKeyboard = FALSE;
 static ULONGLONG g_lastControlInput = 0;
 static WNDPROC g_videoOriginalProc, g_listOriginalProc;
 static HBRUSH g_infoBrush, g_listBrush;
@@ -223,10 +224,11 @@ static UINT g_videoRotation = 0;
 static HRESULT DrawInfoOverlay(void);
 static HRESULT SetInfoOverlayVisible(BOOL visible);
 
-static void ShowPlaybackControls(void) {
+static void ShowPlaybackControls(BOOL fromKeyboard) {
     RECT rc;
     if (!g_video || !g_dcompReady || !g_infoVisual || !GetClientRect(g_video, &rc)) return;
     g_controlsVisible = TRUE;
+    g_controlsFromKeyboard = fromKeyboard;
     g_lastControlInput = GetTickCount64();
     /* Match the known-visible media-info overlay position. */
     DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
@@ -1031,9 +1033,10 @@ static HRESULT DrawInfoOverlay(void) {
             D2DFillRect((DCompUnknown *)target, &fill, (ID2D1Brush *)fillBrush);
             D2DFillRect((DCompUnknown *)target, &volumeTrack, (ID2D1Brush *)trackBrush);
             D2DFillRect((DCompUnknown *)target, &volumeFill, (ID2D1Brush *)fillBrush);
-            _snwprintf_s(timeText, _countof(timeText), _TRUNCATE, L"%02u:%02u / %02u:%02u    音量 %.0f%%",
+            _snwprintf_s(timeText, _countof(timeText), _TRUNCATE, L"%02u:%02u / %02u:%02u    音量 %.0f%%    [%s]",
                 (unsigned)(current / 60), (unsigned)current % 60,
-                (unsigned)(duration / 60), (unsigned)duration % 60, g_volume * 100.0);
+                (unsigned)(duration / 60), (unsigned)duration % 60, g_volume * 100.0,
+                g_controlsFromKeyboard ? L"Tab" : L"鼠标");
             D2DDrawText((DCompUnknown *)target, timeText, (UINT32)wcslen(timeText), textFormat,
                 &textRect, (ID2D1Brush *)textBrush);
         }
@@ -1325,7 +1328,7 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
     if (message == WM_LBUTTONDOWN) {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT rc;
-        if (!g_controlsVisible) ShowPlaybackControls();
+        if (!g_controlsVisible) ShowPlaybackControls(FALSE);
         if (g_controlsVisible && GetClientRect(hwnd, &rc) && pt.y >= 28 && pt.y <= 160) {
             g_lastControlInput = GetTickCount64();
             if (pt.x >= 74 && pt.x <= 534) {
@@ -1436,7 +1439,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         /* Some STATIC subclasses do not receive pointer-down consistently while
            Media Engine owns the composed video surface. Catch the child click here. */
         if (LOWORD(wParam) == WM_LBUTTONDOWN && HIWORD(wParam) == 100) {
-            ShowPlaybackControls();
+            ShowPlaybackControls(FALSE);
             return 0;
         }
         break;
@@ -1848,7 +1851,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
                     if ((msg.lParam & 0x40000000L) == 0) RotateVideo();
                 } else ToggleRandomMode();
                 continue;
-            case VK_TAB: ToggleMediaInfo(); continue;
+            case VK_TAB: ShowPlaybackControls(TRUE); ToggleMediaInfo(); continue;
             case VK_SPACE: NextVideo(); continue;
             case '0': case VK_NUMPAD0: SetPreviewMode(0); continue;
             case '1': case VK_NUMPAD1: SetPreviewMode(10); continue;
