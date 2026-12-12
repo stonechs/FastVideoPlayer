@@ -1431,6 +1431,14 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     case WM_CONTEXTMENU:
         ShowFileAssociationMenu(hwnd, lParam);
         return 0;
+    case WM_PARENTNOTIFY:
+        /* Some STATIC subclasses do not receive pointer-down consistently while
+           Media Engine owns the composed video surface. Catch the child click here. */
+        if (LOWORD(wParam) == WM_LBUTTONDOWN && HIWORD(wParam) == 100) {
+            ShowPlaybackControls();
+            return 0;
+        }
+        break;
     case WM_CTLCOLORLISTBOX:
         if ((HWND)lParam == g_list) {
             SetTextColor((HDC)wParam, RGB(240, 240, 240));
