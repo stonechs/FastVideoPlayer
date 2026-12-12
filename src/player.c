@@ -221,6 +221,7 @@ static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.0;
 static UINT g_videoRotation = 0;
 static HRESULT DrawInfoOverlay(void);
+static HRESULT SetInfoOverlayVisible(BOOL visible);
 
 static void ShowPlaybackControls(void) {
     RECT rc;
@@ -229,6 +230,7 @@ static void ShowPlaybackControls(void) {
     g_lastControlInput = GetTickCount64();
     DCompSetOffset(g_infoVisual, 24.0f, (float)max(0, rc.bottom - 156));
     DrawInfoOverlay();
+    SetInfoOverlayVisible(TRUE);
     SetTimer(g_main, TIMER_CONTROLS, 250, NULL);
 }
 
@@ -239,6 +241,7 @@ static void UpdatePlaybackControls(void) {
         g_controlsVisible = FALSE;
         KillTimer(g_main, TIMER_CONTROLS);
         DrawInfoOverlay();
+        SetInfoOverlayVisible(g_infoVisible);
         return;
     }
     if (!g_engine || g_draggingSeek || g_draggingVolume) return;
@@ -469,14 +472,10 @@ static void ToggleMediaInfo(void) {
     if (g_infoVisible) UpdateMediaInfo();
     if (g_dcompReady && g_infoVisual) {
         HRESULT hr;
-        if (g_infoVisible || g_controlsVisible) {
-            RECT rc; GetClientRect(g_video, &rc);
-            DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 156) : 28.0f);
-            hr = DrawInfoOverlay();
-        } else {
-            hr = DrawInfoOverlay();
-        }
-        if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+        RECT rc; GetClientRect(g_video, &rc);
+        DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 156) : 28.0f);
+        hr = DrawInfoOverlay();
+        if (SUCCEEDED(hr)) hr = SetInfoOverlayVisible(g_infoVisible || g_controlsVisible);
         if (FAILED(hr)) SetStatus(L"无法切换媒体信息图层");
     } else if (g_infoPanel) {
         ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -833,8 +832,6 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
         if (SUCCEEDED(hr)) hr = DCompSetContent(g_infoVisual, (IUnknown *)g_infoSurface);
         if (SUCCEEDED(hr)) hr = DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
         if (SUCCEEDED(hr)) hr = DCompAddVisual(g_dcompRoot, g_mediaVisual);
-        if (SUCCEEDED(hr)) hr = DCompAddVisualAbove(g_dcompRoot, g_infoVisual, g_mediaVisual);
-        if (SUCCEEDED(hr)) g_overlayVisualVisible = TRUE;
         if (SUCCEEDED(hr)) hr = DrawInfoOverlay();
         if (SUCCEEDED(hr)) hr = DCompSetRoot(g_dcompTarget, g_dcompRoot);
         if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
@@ -1051,6 +1048,20 @@ static HRESULT DrawInfoOverlay(void) {
     if (drawingStarted) {
         endHr = DCompSurfaceEndDraw(g_infoSurface);
         if (SUCCEEDED(hr)) hr = endHr;
+    }
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+    return hr;
+}
+
+static HRESULT SetInfoOverlayVisible(BOOL visible) {
+    HRESULT hr = S_OK;
+    if (!g_dcompReady || !g_dcompRoot || !g_infoVisual) return E_UNEXPECTED;
+    if (visible && !g_overlayVisualVisible) {
+        hr = DCompAddVisualAbove(g_dcompRoot, g_infoVisual, g_mediaVisual);
+        if (SUCCEEDED(hr)) g_overlayVisualVisible = TRUE;
+    } else if (!visible && g_overlayVisualVisible) {
+        hr = DCompRemoveVisual(g_dcompRoot, g_infoVisual);
+        if (SUCCEEDED(hr)) g_overlayVisualVisible = FALSE;
     }
     if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
     return hr;
