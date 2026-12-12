@@ -1432,6 +1432,15 @@ static void DeleteSelectedVideo(void) {
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_LBUTTONDOWN: {
+        POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT videoRect;
+        if (g_video && GetWindowRect(g_video, &videoRect)) {
+            MapWindowPoints(NULL, hwnd, (POINT *)&videoRect, 2);
+            if (PtInRect(&videoRect, point)) ShowPlaybackControls(FALSE);
+        }
+        return 0;
+    }
     case WM_CONTEXTMENU:
         ShowFileAssociationMenu(hwnd, lParam);
         return 0;
