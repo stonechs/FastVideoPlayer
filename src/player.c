@@ -228,7 +228,8 @@ static void ShowPlaybackControls(void) {
     if (!g_video || !g_dcompReady || !g_infoVisual || !GetClientRect(g_video, &rc)) return;
     g_controlsVisible = TRUE;
     g_lastControlInput = GetTickCount64();
-    DCompSetOffset(g_infoVisual, 24.0f, (float)max(0, rc.bottom - 156));
+    /* Match the known-visible media-info overlay position. */
+    DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
     DrawInfoOverlay();
     SetInfoOverlayVisible(TRUE);
     SetTimer(g_main, TIMER_CONTROLS, 250, NULL);
@@ -473,7 +474,7 @@ static void ToggleMediaInfo(void) {
     if (g_dcompReady && g_infoVisual) {
         HRESULT hr;
         RECT rc; GetClientRect(g_video, &rc);
-        DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 156) : 28.0f);
+        DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
         hr = DrawInfoOverlay();
         if (SUCCEEDED(hr)) hr = SetInfoOverlayVisible(g_infoVisible || g_controlsVisible);
         if (FAILED(hr)) SetStatus(L"无法切换媒体信息图层");
@@ -1325,7 +1326,7 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT rc;
         if (!g_controlsVisible) ShowPlaybackControls();
-        if (g_controlsVisible && GetClientRect(hwnd, &rc) && pt.y >= rc.bottom - 156 && pt.y <= rc.bottom - 24) {
+        if (g_controlsVisible && GetClientRect(hwnd, &rc) && pt.y >= 28 && pt.y <= 160) {
             g_lastControlInput = GetTickCount64();
             if (pt.x >= 74 && pt.x <= 534) {
                 double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
@@ -1338,7 +1339,7 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
             } else if (pt.x >= 574 && pt.x <= 582) {
                 g_draggingVolume = TRUE;
                 SetCapture(hwnd);
-                g_volume = 1.0 - (double)(pt.y - (rc.bottom - 156) - 22) / 86.0;
+                g_volume = 1.0 - (double)(pt.y - 50) / 86.0;
                 if (g_volume < 0.0) g_volume = 0.0; if (g_volume > 1.0) g_volume = 1.0;
                 g_muted = FALSE;
                 if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
@@ -1357,7 +1358,7 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
             if (fraction < 0.0) fraction = 0.0; if (fraction > 1.0) fraction = 1.0;
             if (duration > 0.0) IMFMediaEngine_SetCurrentTime(g_engine, duration * fraction);
         } else if (g_draggingVolume) {
-            g_volume = 1.0 - (double)(y - (rc.bottom - 156) - 22) / 86.0;
+            g_volume = 1.0 - (double)(y - 50) / 86.0;
             if (g_volume < 0.0) g_volume = 0.0; if (g_volume > 1.0) g_volume = 1.0;
             g_muted = FALSE;
             if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
@@ -1686,7 +1687,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_dcompRefreshScheduled = FALSE;
         if (g_infoVisual) {
             RECT rc; GetClientRect(g_video, &rc);
-            DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 156) : 28.0f);
+            DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
         }
         if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
         return 0;
