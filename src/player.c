@@ -4,7 +4,6 @@
 #define _UNICODE
 #include <windows.h>
 #include <windowsx.h>
-#include <commctrl.h>
 #include <shlwapi.h>
 #include <commdlg.h>
 #include <mfapi.h>
@@ -26,7 +25,6 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "comdlg32.lib")
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dcomp.lib")
@@ -88,6 +86,10 @@ static void D2DDrawText(DCompUnknown *target, const WCHAR *text, UINT32 length,
 static HRESULT D2DEndDraw(DCompUnknown *target) {
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, UINT64 *, UINT64 *);
     return ((Fn)target->lpVtbl[49])((ID2D1RenderTarget *)target, NULL, NULL);
+}
+static void D2DFillRect(DCompUnknown *target, const D2D1_RECT_F *rect, ID2D1Brush *brush) {
+    typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const D2D1_RECT_F *, ID2D1Brush *);
+    ((Fn)target->lpVtbl[17])((ID2D1RenderTarget *)target, rect, brush);
 }
 
 static HRESULT DCompCreateTarget(DCompUnknown *device, HWND hwnd, BOOL topmost, DCompUnknown **target) {
@@ -175,8 +177,9 @@ typedef struct NotifyObject {
 } NotifyObject;
 
 static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
-static HWND g_seekBar, g_volumeBar, g_seekLabel, g_volumeLabel;
 static BOOL g_controlsVisible = FALSE, g_draggingSeek = FALSE;
+static BOOL g_draggingVolume = FALSE, g_overlayVisualVisible = FALSE;
+static ULONGLONG g_lastControlInput = 0;
 static WNDPROC g_videoOriginalProc, g_listOriginalProc;
 static HBRUSH g_infoBrush, g_listBrush;
 static IMFMediaEngine *g_engine;
@@ -216,42 +219,43 @@ static LONG_PTR g_windowExStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.0;
 static UINT g_videoRotation = 0;
+static HRESULT DrawInfoOverlay(void);
 
 static void ShowPlaybackControls(void) {
     RECT rc;
-    int width, height, panelHeight = 72, volumeWidth = 72;
-    if (!g_video || !g_seekBar || !GetClientRect(g_video, &rc)) return;
-    width = rc.right - rc.left; height = rc.bottom - rc.top;
-    if (width < 300 || height < 120) return;
+    if (!g_video || !g_dcompReady || !g_infoVisual || !GetClientRect(g_video, &rc)) return;
     g_controlsVisible = TRUE;
-    MoveWindow(g_seekLabel, 12, height - panelHeight + 6, 44, 22, TRUE);
-    MoveWindow(g_seekBar, 56, height - panelHeight + 2, width - volumeWidth - 76, 32, TRUE);
-    MoveWindow(g_volumeLabel, width - volumeWidth, height - panelHeight + 3, volumeWidth, 20, TRUE);
-    MoveWindow(g_volumeBar, width - volumeWidth + 18, height - panelHeight + 21, 32, 45, TRUE);
-    ShowWindow(g_seekLabel, SW_SHOW); ShowWindow(g_seekBar, SW_SHOW);
-    ShowWindow(g_volumeLabel, SW_SHOW); ShowWindow(g_volumeBar, SW_SHOW);
-    SetWindowPos(g_seekBar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetWindowPos(g_volumeBar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_lastControlInput = GetTickCount64();
+    DCompSetOffset(g_infoVisual, 24.0f, (float)max(0, rc.bottom - 156));
+    if (!g_overlayVisualVisible) {
+        if (SUCCEEDED(DCompAddVisualAbove(g_dcompRoot, g_infoVisual, g_mediaVisual)))
+            g_overlayVisualVisible = TRUE;
+    }
+    DrawInfoOverlay();
     SetTimer(g_main, TIMER_CONTROLS, 250, NULL);
 }
 
 static void UpdatePlaybackControls(void) {
     double duration, current;
-    WCHAR label[32];
-    if (!g_controlsVisible || !g_engine || g_draggingSeek) return;
+    if (!g_controlsVisible) return;
+    if (!g_draggingSeek && !g_draggingVolume && GetTickCount64() - g_lastControlInput >= 5000) {
+        g_controlsVisible = FALSE;
+        KillTimer(g_main, TIMER_CONTROLS);
+        if (!g_infoVisible && g_overlayVisualVisible) {
+            DCompRemoveVisual(g_dcompRoot, g_infoVisual);
+            g_overlayVisualVisible = FALSE;
+        } else DrawInfoOverlay();
+        DCompCommit(g_dcompDevice);
+        return;
+    }
+    if (!g_engine || g_draggingSeek || g_draggingVolume) return;
     duration = IMFMediaEngine_GetDuration(g_engine);
     current = IMFMediaEngine_GetCurrentTime(g_engine);
     if (duration > 0.0 && current >= 0.0) {
-        int pos = (int)(current * 1000.0 / duration + 0.5);
-        if (pos < 0) pos = 0; if (pos > 1000) pos = 1000;
-        SendMessageW(g_seekBar, TBM_SETPOS, TRUE, pos);
-        _snwprintf_s(label, _countof(label), _TRUNCATE, L"%02u:%02u", (unsigned)(current / 60), (unsigned)current % 60);
-        SetWindowTextW(g_seekLabel, label);
     }
-    SendMessageW(g_volumeBar, TBM_SETPOS, TRUE, (LPARAM)(g_volume * 100.0 + 0.5));
+    DrawInfoOverlay();
 }
 
-static HRESULT DrawInfoOverlay(void);
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending);
 static HRESULT DetachDCompVideoSurface(void);
 static HRESULT ApplyDCompVideoSurface(HANDLE swapchain);
@@ -472,8 +476,15 @@ static void ToggleMediaInfo(void) {
     if (g_infoVisible) UpdateMediaInfo();
     if (g_dcompReady && g_infoVisual) {
         HRESULT hr;
-        if (g_infoVisible) hr = DCompAddVisualAbove(g_dcompRoot, g_infoVisual, g_mediaVisual);
-        else hr = DCompRemoveVisual(g_dcompRoot, g_infoVisual);
+        if (g_infoVisible || g_controlsVisible) {
+            RECT rc; GetClientRect(g_video, &rc);
+            DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 156) : 28.0f);
+            hr = DCompAddVisualAbove(g_dcompRoot, g_infoVisual, g_mediaVisual);
+            if (SUCCEEDED(hr)) g_overlayVisualVisible = TRUE;
+        } else {
+            hr = DCompRemoveVisual(g_dcompRoot, g_infoVisual);
+            if (SUCCEEDED(hr)) g_overlayVisualVisible = FALSE;
+        }
         if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
         if (FAILED(hr)) SetStatus(L"无法切换媒体信息图层");
     } else if (g_infoPanel) {
@@ -964,7 +975,7 @@ static HRESULT DetachDCompVideoSurface(void) {
 static HRESULT DrawInfoOverlay(void) {
     IDXGISurface *surface = NULL;
     ID2D1RenderTarget *target = NULL;
-    ID2D1SolidColorBrush *shadowBrush = NULL, *textBrush = NULL;
+    ID2D1SolidColorBrush *shadowBrush = NULL, *textBrush = NULL, *trackBrush = NULL, *fillBrush = NULL;
     void *textFormat = NULL;
     POINT offset;
     D2D1_RENDER_TARGET_PROPERTIES props = { 0 };
@@ -972,6 +983,8 @@ static HRESULT DrawInfoOverlay(void) {
     D2D1_COLOR_F clearColor = { 0.0f, 0.0f, 0.0f, 0.0f };
     D2D1_COLOR_F shadowColor = { 0.0f, 0.0f, 0.0f, 0.78f };
     D2D1_COLOR_F textColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+    D2D1_COLOR_F trackColor = { 0.30f, 0.30f, 0.30f, 0.90f };
+    D2D1_COLOR_F fillColor = { 0.10f, 0.55f, 0.95f, 1.0f };
     D2D1_RECT_F shadowRect = { 15.5f, 13.5f, 567.5f, 125.5f };
     D2D1_RECT_F textRect = { 14.0f, 12.0f, 566.0f, 124.0f };
     D2D1_FACTORY_OPTIONS factoryOptions = { 0 };
@@ -996,6 +1009,8 @@ static HRESULT DrawInfoOverlay(void) {
         (DCompUnknown *)target, &shadowColor, &shadowBrush);
     if (SUCCEEDED(hr)) hr = D2DCreateBrush(
         (DCompUnknown *)target, &textColor, &textBrush);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &trackColor, &trackBrush);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &fillColor, &fillBrush);
     if (SUCCEEDED(hr)) hr = DWriteCreateTextFormat(g_writeFactory, L"Segoe UI", &textFormat);
     if (SUCCEEDED(hr)) hr = DWriteSetWordWrapping(textFormat, 0);
     if (SUCCEEDED(hr)) {
@@ -1004,14 +1019,39 @@ static HRESULT DrawInfoOverlay(void) {
         D2DSetTransform((DCompUnknown *)target, &transform);
         D2DBeginDraw((DCompUnknown *)target);
         D2DClear((DCompUnknown *)target, &clearColor);
-        D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
-            textFormat, &shadowRect, (ID2D1Brush *)shadowBrush);
-        D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
-            textFormat, &textRect, (ID2D1Brush *)textBrush);
+        if (g_infoVisible) {
+            D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
+                textFormat, &shadowRect, (ID2D1Brush *)shadowBrush);
+            D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
+                textFormat, &textRect, (ID2D1Brush *)textBrush);
+        }
+        if (g_controlsVisible) {
+            double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
+            double current = g_engine ? IMFMediaEngine_GetCurrentTime(g_engine) : 0.0;
+            float progress = duration > 0.0 ? (float)(current / duration) : 0.0f;
+            D2D1_RECT_F panel = { 0.0f, 0.0f, 580.0f, 132.0f };
+            D2D1_RECT_F track = { 50.0f, 78.0f, 510.0f, 86.0f };
+            D2D1_RECT_F fill = { 50.0f, 78.0f, 50.0f + 460.0f * progress, 86.0f };
+            D2D1_RECT_F volumeTrack = { 550.0f, 22.0f, 558.0f, 108.0f };
+            D2D1_RECT_F volumeFill = { 550.0f, 108.0f - 86.0f * (float)g_volume, 558.0f, 108.0f };
+            WCHAR timeText[48];
+            D2DFillRect((DCompUnknown *)target, &panel, (ID2D1Brush *)shadowBrush);
+            D2DFillRect((DCompUnknown *)target, &track, (ID2D1Brush *)trackBrush);
+            D2DFillRect((DCompUnknown *)target, &fill, (ID2D1Brush *)fillBrush);
+            D2DFillRect((DCompUnknown *)target, &volumeTrack, (ID2D1Brush *)trackBrush);
+            D2DFillRect((DCompUnknown *)target, &volumeFill, (ID2D1Brush *)fillBrush);
+            _snwprintf_s(timeText, _countof(timeText), _TRUNCATE, L"%02u:%02u / %02u:%02u    音量 %.0f%%",
+                (unsigned)(current / 60), (unsigned)current % 60,
+                (unsigned)(duration / 60), (unsigned)duration % 60, g_volume * 100.0);
+            D2DDrawText((DCompUnknown *)target, timeText, (UINT32)wcslen(timeText), textFormat,
+                &textRect, (ID2D1Brush *)textBrush);
+        }
         hr = D2DEndDraw((DCompUnknown *)target);
     }
     if (textFormat) DCompRelease((DCompUnknown *)textFormat);
     if (textBrush) DCompRelease((DCompUnknown *)textBrush);
+    if (trackBrush) DCompRelease((DCompUnknown *)trackBrush);
+    if (fillBrush) DCompRelease((DCompUnknown *)fillBrush);
     if (shadowBrush) DCompRelease((DCompUnknown *)shadowBrush);
     if (target) DCompRelease((DCompUnknown *)target);
     if (surface) IDXGISurface_Release(surface);
@@ -1278,25 +1318,52 @@ static void AdjustVolume(double deltaPercent) {
 
 static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_LBUTTONDOWN) {
-        ShowPlaybackControls();
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT rc;
+        if (!g_controlsVisible) ShowPlaybackControls();
+        if (g_controlsVisible && GetClientRect(hwnd, &rc) && pt.y >= rc.bottom - 156 && pt.y <= rc.bottom - 24) {
+            g_lastControlInput = GetTickCount64();
+            if (pt.x >= 74 && pt.x <= 534) {
+                double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
+                if (duration > 0.0) {
+                    g_draggingSeek = TRUE;
+                    SetCapture(hwnd);
+                    IMFMediaEngine_SetCurrentTime(g_engine, duration * (pt.x - 74) / 460.0);
+                    DrawInfoOverlay();
+                }
+            } else if (pt.x >= 574 && pt.x <= 582) {
+                g_draggingVolume = TRUE;
+                SetCapture(hwnd);
+                g_volume = 1.0 - (double)(pt.y - (rc.bottom - 156) - 22) / 86.0;
+                if (g_volume < 0.0) g_volume = 0.0; if (g_volume > 1.0) g_volume = 1.0;
+                g_muted = FALSE;
+                if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
+                DrawInfoOverlay();
+            }
+        }
         return 0;
     }
-    if (message == WM_HSCROLL && ((HWND)lParam == g_seekBar || (HWND)lParam == g_volumeBar)) {
-        int code = LOWORD(wParam);
-        if ((HWND)lParam == g_seekBar) {
-            double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
-            int pos = (int)SendMessageW(g_seekBar, TBM_GETPOS, 0, 0);
-            g_draggingSeek = (code == TB_THUMBTRACK || code == TB_THUMBPOSITION);
-            if (duration > 0.0 && (code == TB_THUMBPOSITION || code == TB_ENDTRACK || code == TB_LINEUP || code == TB_LINEDOWN || code == TB_PAGEUP || code == TB_PAGEDOWN)) {
-                IMFMediaEngine_SetCurrentTime(g_engine, duration * pos / 1000.0);
-                g_draggingSeek = FALSE;
-            }
-        } else {
-            g_volume = (double)SendMessageW(g_volumeBar, TBM_GETPOS, 0, 0) / 100.0;
+    if (message == WM_MOUSEMOVE && (g_draggingSeek || g_draggingVolume)) {
+        int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+        RECT rc; GetClientRect(hwnd, &rc);
+        g_lastControlInput = GetTickCount64();
+        if (g_draggingSeek && g_engine) {
+            double duration = IMFMediaEngine_GetDuration(g_engine);
+            double fraction = (double)(x - 74) / 460.0;
+            if (fraction < 0.0) fraction = 0.0; if (fraction > 1.0) fraction = 1.0;
+            if (duration > 0.0) IMFMediaEngine_SetCurrentTime(g_engine, duration * fraction);
+        } else if (g_draggingVolume) {
+            g_volume = 1.0 - (double)(y - (rc.bottom - 156) - 22) / 86.0;
+            if (g_volume < 0.0) g_volume = 0.0; if (g_volume > 1.0) g_volume = 1.0;
             g_muted = FALSE;
             if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
         }
-        UpdatePlaybackControls();
+        DrawInfoOverlay();
+        return 0;
+    }
+    if (message == WM_LBUTTONUP && (g_draggingSeek || g_draggingVolume)) {
+        g_draggingSeek = g_draggingVolume = FALSE;
+        ReleaseCapture();
         return 0;
     }
     if (message == WM_CONTEXTMENU) {
@@ -1380,18 +1447,6 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)100, GetModuleHandleW(NULL), NULL);
         if (g_video) g_videoOriginalProc = (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoWindowProc);
-        g_seekLabel = CreateWindowExW(0, L"STATIC", L"00:00", WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
-            0, 0, 1, 1, g_video, NULL, GetModuleHandleW(NULL), NULL);
-        g_seekBar = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TOOLTIPS,
-            0, 0, 1, 1, g_video, (HMENU)105, GetModuleHandleW(NULL), NULL);
-        g_volumeLabel = CreateWindowExW(0, L"STATIC", L"音量", WS_CHILD | SS_CENTER,
-            0, 0, 1, 1, g_video, NULL, GetModuleHandleW(NULL), NULL);
-        g_volumeBar = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_VERT | TBS_NOTICKS,
-            0, 0, 1, 1, g_video, (HMENU)106, GetModuleHandleW(NULL), NULL);
-        if (g_seekBar) { SendMessageW(g_seekBar, TBM_SETRANGE, TRUE, MAKELONG(0, 1000)); SendMessageW(g_seekBar, TBM_SETPAGESIZE, 0, 50); }
-        if (g_volumeBar) { SendMessageW(g_volumeBar, TBM_SETRANGE, TRUE, MAKELONG(0, 100)); SendMessageW(g_volumeBar, TBM_SETPOS, TRUE, 0); }
-        ShowWindow(g_seekLabel, SW_HIDE); ShowWindow(g_seekBar, SW_HIDE);
-        ShowWindow(g_volumeLabel, SW_HIDE); ShowWindow(g_volumeBar, SW_HIDE);
         g_playlistPanel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)104, GetModuleHandleW(NULL), NULL);
         g_list = CreateWindowExW(0, L"LISTBOX", NULL,
@@ -1617,7 +1672,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_APP_DCOMP_REFRESH:
         g_dcompRefreshScheduled = FALSE;
-        if (g_infoVisual) DCompSetOffset(g_infoVisual, (float)(g_fullscreen ? 28 : 24), 28.0f);
+        if (g_infoVisual) {
+            RECT rc; GetClientRect(g_video, &rc);
+            DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 156) : 28.0f);
+        }
         if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
         return 0;
     case WM_DESTROY:
@@ -1659,13 +1717,11 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, int showCommand) {
     WNDCLASSEXW wc = { 0 };
-    INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_BAR_CLASSES };
     HWND hwnd;
     MSG msg;
     HRESULT hr;
     BOOL smokeFileSelected = FALSE;
     (void)previous; (void)showCommand;
-    if (!InitCommonControlsEx(&controls)) return 1;
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
     g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
     g_headlessSmokeAssociation = commandLine && wcsstr(commandLine, L"--smoke-association") != NULL;
