@@ -89,7 +89,8 @@ static HRESULT D2DEndDraw(DCompUnknown *target) {
 }
 static void D2DFillRect(DCompUnknown *target, const D2D1_RECT_F *rect, ID2D1Brush *brush) {
     typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const D2D1_RECT_F *, ID2D1Brush *);
-    ((Fn)target->lpVtbl[17])((ID2D1RenderTarget *)target, rect, brush);
+    /* ID2D1RenderTarget::FillRectangle is vtable slot 16 (IUnknown is 0-2). */
+    ((Fn)target->lpVtbl[16])((ID2D1RenderTarget *)target, rect, brush);
 }
 
 static HRESULT DCompCreateTarget(DCompUnknown *device, HWND hwnd, BOOL topmost, DCompUnknown **target) {
