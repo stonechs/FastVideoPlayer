@@ -4,6 +4,7 @@
 #define _UNICODE
 #include <windows.h>
 #include <windowsx.h>
+#include <commctrl.h>
 #include <shlwapi.h>
 #include <commdlg.h>
 #include <mfapi.h>
@@ -25,6 +26,7 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dcomp.lib")
@@ -157,6 +159,7 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_SMOKE 2
 #define TIMER_SMOKE_SWITCH 3
 #define TIMER_SMOKE_FULLSCREEN 6
+#define TIMER_CONTROLS 7
 #define IDM_ASSOCIATE_VIDEO_FORMATS 4001
 #define SHCNE_ASSOCCHANGED 0x08000000L
 #define SHCNF_IDLIST 0x0000
@@ -172,6 +175,8 @@ typedef struct NotifyObject {
 } NotifyObject;
 
 static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
+static HWND g_seekBar, g_volumeBar, g_seekLabel, g_volumeLabel;
+static BOOL g_controlsVisible = FALSE, g_draggingSeek = FALSE;
 static WNDPROC g_videoOriginalProc, g_listOriginalProc;
 static HBRUSH g_infoBrush, g_listBrush;
 static IMFMediaEngine *g_engine;
@@ -211,6 +216,40 @@ static LONG_PTR g_windowExStyle;
 static WINDOWPLACEMENT g_placement = { sizeof(WINDOWPLACEMENT) };
 static double g_volume = 0.0;
 static UINT g_videoRotation = 0;
+
+static void ShowPlaybackControls(void) {
+    RECT rc;
+    int width, height, panelHeight = 72, volumeWidth = 72;
+    if (!g_video || !g_seekBar || !GetClientRect(g_video, &rc)) return;
+    width = rc.right - rc.left; height = rc.bottom - rc.top;
+    if (width < 300 || height < 120) return;
+    g_controlsVisible = TRUE;
+    MoveWindow(g_seekLabel, 12, height - panelHeight + 6, 44, 22, TRUE);
+    MoveWindow(g_seekBar, 56, height - panelHeight + 2, width - volumeWidth - 76, 32, TRUE);
+    MoveWindow(g_volumeLabel, width - volumeWidth, height - panelHeight + 3, volumeWidth, 20, TRUE);
+    MoveWindow(g_volumeBar, width - volumeWidth + 18, height - panelHeight + 21, 32, 45, TRUE);
+    ShowWindow(g_seekLabel, SW_SHOW); ShowWindow(g_seekBar, SW_SHOW);
+    ShowWindow(g_volumeLabel, SW_SHOW); ShowWindow(g_volumeBar, SW_SHOW);
+    SetWindowPos(g_seekBar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(g_volumeBar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetTimer(g_main, TIMER_CONTROLS, 250, NULL);
+}
+
+static void UpdatePlaybackControls(void) {
+    double duration, current;
+    WCHAR label[32];
+    if (!g_controlsVisible || !g_engine || g_draggingSeek) return;
+    duration = IMFMediaEngine_GetDuration(g_engine);
+    current = IMFMediaEngine_GetCurrentTime(g_engine);
+    if (duration > 0.0 && current >= 0.0) {
+        int pos = (int)(current * 1000.0 / duration + 0.5);
+        if (pos < 0) pos = 0; if (pos > 1000) pos = 1000;
+        SendMessageW(g_seekBar, TBM_SETPOS, TRUE, pos);
+        _snwprintf_s(label, _countof(label), _TRUNCATE, L"%02u:%02u", (unsigned)(current / 60), (unsigned)current % 60);
+        SetWindowTextW(g_seekLabel, label);
+    }
+    SendMessageW(g_volumeBar, TBM_SETPOS, TRUE, (LPARAM)(g_volume * 100.0 + 0.5));
+}
 
 static HRESULT DrawInfoOverlay(void);
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending);
@@ -1238,6 +1277,28 @@ static void AdjustVolume(double deltaPercent) {
 }
 
 static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_LBUTTONDOWN) {
+        ShowPlaybackControls();
+        return 0;
+    }
+    if (message == WM_HSCROLL && ((HWND)lParam == g_seekBar || (HWND)lParam == g_volumeBar)) {
+        int code = LOWORD(wParam);
+        if ((HWND)lParam == g_seekBar) {
+            double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
+            int pos = (int)SendMessageW(g_seekBar, TBM_GETPOS, 0, 0);
+            g_draggingSeek = (code == TB_THUMBTRACK || code == TB_THUMBPOSITION);
+            if (duration > 0.0 && (code == TB_THUMBPOSITION || code == TB_ENDTRACK || code == TB_LINEUP || code == TB_LINEDOWN || code == TB_PAGEUP || code == TB_PAGEDOWN)) {
+                IMFMediaEngine_SetCurrentTime(g_engine, duration * pos / 1000.0);
+                g_draggingSeek = FALSE;
+            }
+        } else {
+            g_volume = (double)SendMessageW(g_volumeBar, TBM_GETPOS, 0, 0) / 100.0;
+            g_muted = FALSE;
+            if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
+        }
+        UpdatePlaybackControls();
+        return 0;
+    }
     if (message == WM_CONTEXTMENU) {
         ShowFileAssociationMenu(g_main, lParam);
         return 0;
@@ -1319,6 +1380,18 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)100, GetModuleHandleW(NULL), NULL);
         if (g_video) g_videoOriginalProc = (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoWindowProc);
+        g_seekLabel = CreateWindowExW(0, L"STATIC", L"00:00", WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
+            0, 0, 1, 1, g_video, NULL, GetModuleHandleW(NULL), NULL);
+        g_seekBar = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TOOLTIPS,
+            0, 0, 1, 1, g_video, (HMENU)105, GetModuleHandleW(NULL), NULL);
+        g_volumeLabel = CreateWindowExW(0, L"STATIC", L"音量", WS_CHILD | SS_CENTER,
+            0, 0, 1, 1, g_video, NULL, GetModuleHandleW(NULL), NULL);
+        g_volumeBar = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_VERT | TBS_NOTICKS,
+            0, 0, 1, 1, g_video, (HMENU)106, GetModuleHandleW(NULL), NULL);
+        if (g_seekBar) { SendMessageW(g_seekBar, TBM_SETRANGE, TRUE, MAKELONG(0, 1000)); SendMessageW(g_seekBar, TBM_SETPAGESIZE, 0, 50); }
+        if (g_volumeBar) { SendMessageW(g_volumeBar, TBM_SETRANGE, TRUE, MAKELONG(0, 100)); SendMessageW(g_volumeBar, TBM_SETPOS, TRUE, 0); }
+        ShowWindow(g_seekLabel, SW_HIDE); ShowWindow(g_seekBar, SW_HIDE);
+        ShowWindow(g_volumeLabel, SW_HIDE); ShowWindow(g_volumeBar, SW_HIDE);
         g_playlistPanel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_BLACKRECT,
             0, 0, 1, 1, hwnd, (HMENU)104, GetModuleHandleW(NULL), NULL);
         g_list = CreateWindowExW(0, L"LISTBOX", NULL,
@@ -1387,6 +1460,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_TIMER:
+        if (wParam == TIMER_CONTROLS) { UpdatePlaybackControls(); return 0; }
         if (wParam == TIMER_SMOKE_FULLSCREEN) {
             KillTimer(hwnd, TIMER_SMOKE_FULLSCREEN);
             if (g_smokePhase == 3) {
@@ -1547,6 +1621,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
         return 0;
     case WM_DESTROY:
+        KillTimer(hwnd, TIMER_CONTROLS);
         KillTimer(hwnd, TIMER_PREVIEW);
         KillTimer(hwnd, TIMER_SMOKE);
         KillTimer(hwnd, TIMER_SMOKE_SWITCH);
@@ -1584,11 +1659,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, int showCommand) {
     WNDCLASSEXW wc = { 0 };
+    INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_BAR_CLASSES };
     HWND hwnd;
     MSG msg;
     HRESULT hr;
     BOOL smokeFileSelected = FALSE;
     (void)previous; (void)showCommand;
+    if (!InitCommonControlsEx(&controls)) return 1;
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
     g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
     g_headlessSmokeAssociation = commandLine && wcsstr(commandLine, L"--smoke-association") != NULL;
