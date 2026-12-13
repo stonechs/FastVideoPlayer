@@ -92,6 +92,10 @@ static void D2DFillRect(DCompUnknown *target, const D2D1_RECT_F *rect, ID2D1Brus
     /* ID2D1RenderTarget::FillRectangle is vtable slot 16 (IUnknown is 0-2). */
     ((Fn)target->lpVtbl[17])((ID2D1RenderTarget *)target, rect, brush);
 }
+static void D2DFillEllipse(DCompUnknown *target, const D2D1_ELLIPSE *ellipse, ID2D1Brush *brush) {
+    typedef void (STDMETHODCALLTYPE *Fn)(ID2D1RenderTarget *, const D2D1_ELLIPSE *, ID2D1Brush *);
+    ((Fn)target->lpVtbl[21])((ID2D1RenderTarget *)target, ellipse, brush);
+}
 
 static HRESULT DCompCreateTarget(DCompUnknown *device, HWND hwnd, BOOL topmost, DCompUnknown **target) {
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(DCompUnknown *, HWND, BOOL, DCompUnknown **);
@@ -163,6 +167,7 @@ static void DCompRelease(DCompUnknown *object) {
 #define TIMER_SMOKE_SWITCH 3
 #define TIMER_SMOKE_FULLSCREEN 6
 #define TIMER_CONTROLS 7
+#define CONTROL_SURFACE_WIDTH 4096
 #define IDM_ASSOCIATE_VIDEO_FORMATS 4001
 #define SHCNE_ASSOCCHANGED 0x08000000L
 #define SHCNF_IDLIST 0x0000
@@ -181,6 +186,7 @@ static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
 static BOOL g_controlsVisible = FALSE, g_draggingSeek = FALSE;
 static BOOL g_draggingVolume = FALSE, g_overlayVisualVisible = FALSE;
 static BOOL g_controlsFromKeyboard = FALSE;
+static double g_seekPreview = 0.0;
 static ULONGLONG g_lastControlInput = 0;
 static WNDPROC g_videoOriginalProc, g_listOriginalProc;
 static HBRUSH g_infoBrush, g_listBrush;
@@ -224,14 +230,45 @@ static UINT g_videoRotation = 0;
 static HRESULT DrawInfoOverlay(void);
 static HRESULT SetInfoOverlayVisible(BOOL visible);
 
+static void LoadSavedVolume(void) {
+    HKEY key;
+    DWORD value = 0, size = sizeof(value), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\FastVideoPlayer", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(key, L"VolumePermille", NULL, &type, (BYTE *)&value, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && value <= 1000) g_volume = (double)value / 1000.0;
+        RegCloseKey(key);
+    }
+}
+
+static void SaveVolume(void) {
+    HKEY key;
+    DWORD disposition, value = (DWORD)(g_volume * 1000.0 + 0.5);
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\FastVideoPlayer", 0, NULL, 0,
+        KEY_SET_VALUE, NULL, &key, &disposition) == ERROR_SUCCESS) {
+        RegSetValueExW(key, L"VolumePermille", 0, REG_DWORD, (const BYTE *)&value, sizeof(value));
+        RegCloseKey(key);
+    }
+}
+
+static void GetControlGeometry(HWND hwnd, RECT *client, int *top, int *seekStart,
+        int *seekEnd, int *volumeStart, int *volumeEnd) {
+    int panelWidth;
+    GetClientRect(hwnd, client);
+    panelWidth = min(CONTROL_SURFACE_WIDTH, max(480, client->right - 48));
+    *top = max(0, client->bottom - 132);
+    *seekStart = 24 + 28;
+    *volumeStart = 24 + panelWidth - 148;
+    *volumeEnd = 24 + panelWidth - 24;
+    *seekEnd = *volumeStart - 28;
+}
+
 static void ShowPlaybackControls(BOOL fromKeyboard) {
     RECT rc;
     if (!g_video || !g_dcompReady || !g_infoVisual || !GetClientRect(g_video, &rc)) return;
     g_controlsVisible = TRUE;
     g_controlsFromKeyboard = fromKeyboard;
     g_lastControlInput = GetTickCount64();
-    /* Match the known-visible media-info overlay position. */
-    DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
+    DCompSetOffset(g_infoVisual, 24.0f, (float)max(0, rc.bottom - 132));
     DrawInfoOverlay();
     SetInfoOverlayVisible(TRUE);
     SetTimer(g_main, TIMER_CONTROLS, 250, NULL);
@@ -476,7 +513,7 @@ static void ToggleMediaInfo(void) {
     if (g_dcompReady && g_infoVisual) {
         HRESULT hr;
         RECT rc; GetClientRect(g_video, &rc);
-        DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
+        DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 132) : 28.0f);
         hr = DrawInfoOverlay();
         if (SUCCEEDED(hr)) hr = SetInfoOverlayVisible(g_infoVisible || g_controlsVisible);
         if (FAILED(hr)) SetStatus(L"无法切换媒体信息图层");
@@ -830,7 +867,7 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
         if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_dcompRoot);
         if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_mediaVisual);
         if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_infoVisual);
-        if (SUCCEEDED(hr)) hr = DCompCreateSurface(g_dcompDevice, 580, 132,
+        if (SUCCEEDED(hr)) hr = DCompCreateSurface(g_dcompDevice, CONTROL_SURFACE_WIDTH, 132,
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &g_infoSurface);
         if (SUCCEEDED(hr)) hr = DCompSetContent(g_infoVisual, (IUnknown *)g_infoSurface);
         if (SUCCEEDED(hr)) hr = DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
@@ -983,7 +1020,11 @@ static HRESULT DrawInfoOverlay(void) {
     D2D1_FACTORY_OPTIONS factoryOptions = { 0 };
     HRESULT hr, endHr = S_OK;
     BOOL drawingStarted = FALSE;
+    RECT videoRect;
+    float panelWidth = 580.0f;
     if (!g_infoSurface || !g_dcompDevice) return E_UNEXPECTED;
+    if (g_video && GetClientRect(g_video, &videoRect))
+        panelWidth = (float)min(CONTROL_SURFACE_WIDTH, max(480, videoRect.right - 48));
     hr = DCompSurfaceBeginDraw(g_infoSurface, &IID_IDXGISurfaceLocal, (void **)&surface, &offset);
     if (SUCCEEDED(hr)) drawingStarted = TRUE;
     if (SUCCEEDED(hr) && !g_d2dFactory)
@@ -1021,18 +1062,32 @@ static HRESULT DrawInfoOverlay(void) {
         if (g_controlsVisible) {
             double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
             double current = g_engine ? IMFMediaEngine_GetCurrentTime(g_engine) : 0.0;
-            float progress = duration > 0.0 ? (float)(current / duration) : 0.0f;
-            D2D1_RECT_F panel = { 0.0f, 0.0f, 580.0f, 132.0f };
-            D2D1_RECT_F track = { 50.0f, 78.0f, 510.0f, 86.0f };
-            D2D1_RECT_F fill = { 50.0f, 78.0f, 50.0f + 460.0f * progress, 86.0f };
-            D2D1_RECT_F volumeTrack = { 550.0f, 22.0f, 558.0f, 108.0f };
-            D2D1_RECT_F volumeFill = { 550.0f, 108.0f - 86.0f * (float)g_volume, 558.0f, 108.0f };
+            float progress = duration > 0.0 ? (float)((g_draggingSeek ? g_seekPreview : current / duration)) : 0.0f;
+            float seekStart = 28.0f, volumeStart = panelWidth - 148.0f, volumeEnd = panelWidth - 24.0f;
+            float seekEnd = volumeStart - 28.0f, seekKnobX, volumeKnobX;
+            D2D1_RECT_F panel = { 0.0f, 0.0f, panelWidth, 132.0f };
+            D2D1_RECT_F track = { seekStart, 78.0f, seekEnd, 86.0f };
+            D2D1_RECT_F fill;
+            D2D1_RECT_F volumeTrack = { volumeStart, 78.0f, volumeEnd, 86.0f };
+            D2D1_RECT_F volumeFill;
+            D2D1_ELLIPSE seekKnob, volumeKnob;
             WCHAR timeText[48];
+            if (progress < 0.0f) progress = 0.0f;
+            if (progress > 1.0f) progress = 1.0f;
+            seekKnobX = seekStart + (seekEnd - seekStart) * progress;
+            volumeKnobX = volumeStart + (volumeEnd - volumeStart) * (float)g_volume;
+            fill = (D2D1_RECT_F){ seekStart, 78.0f, seekKnobX, 86.0f };
+            volumeFill = (D2D1_RECT_F){ volumeStart, 78.0f, volumeKnobX, 86.0f };
+            seekKnob = (D2D1_ELLIPSE){ { seekKnobX, 82.0f }, 9.0f, 9.0f };
+            volumeKnob = (D2D1_ELLIPSE){ { volumeKnobX, 82.0f }, 9.0f, 9.0f };
+            textRect.right = panelWidth - 14.0f;
             D2DFillRect((DCompUnknown *)target, &panel, (ID2D1Brush *)shadowBrush);
             D2DFillRect((DCompUnknown *)target, &track, (ID2D1Brush *)trackBrush);
             D2DFillRect((DCompUnknown *)target, &fill, (ID2D1Brush *)fillBrush);
             D2DFillRect((DCompUnknown *)target, &volumeTrack, (ID2D1Brush *)trackBrush);
             D2DFillRect((DCompUnknown *)target, &volumeFill, (ID2D1Brush *)fillBrush);
+            D2DFillEllipse((DCompUnknown *)target, &seekKnob, (ID2D1Brush *)textBrush);
+            D2DFillEllipse((DCompUnknown *)target, &volumeKnob, (ID2D1Brush *)textBrush);
             _snwprintf_s(timeText, _countof(timeText), _TRUNCATE, L"%02u:%02u / %02u:%02u    音量 %.0f%%    [%s]",
                 (unsigned)(current / 60), (unsigned)current % 60,
                 (unsigned)(duration / 60), (unsigned)duration % 60, g_volume * 100.0,
@@ -1320,6 +1375,7 @@ static void AdjustVolume(double deltaPercent) {
     if (g_volume > 1.0) g_volume = 1.0;
     g_muted = FALSE;
     if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
+    SaveVolume();
     _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"音量 %.1f%%", g_volume * 100.0);
     SetStatus(msg);
 }
@@ -1328,21 +1384,24 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
     if (message == WM_LBUTTONDOWN) {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         RECT rc;
+        int top, seekStart, seekEnd, volumeStart, volumeEnd;
         if (!g_controlsVisible) ShowPlaybackControls(FALSE);
-        if (g_controlsVisible && GetClientRect(hwnd, &rc) && pt.y >= 28 && pt.y <= 160) {
+        GetControlGeometry(hwnd, &rc, &top, &seekStart, &seekEnd, &volumeStart, &volumeEnd);
+        if (g_controlsVisible && pt.y >= top + 62 && pt.y <= top + 102) {
             g_lastControlInput = GetTickCount64();
-            if (pt.x >= 74 && pt.x <= 534) {
+            if (pt.x >= seekStart - 8 && pt.x <= seekEnd + 8) {
                 double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
                 if (duration > 0.0) {
                     g_draggingSeek = TRUE;
                     SetCapture(hwnd);
-                    IMFMediaEngine_SetCurrentTime(g_engine, duration * (pt.x - 74) / 460.0);
+                    g_seekPreview = (double)(pt.x - seekStart) / (seekEnd - seekStart);
+                    if (g_seekPreview < 0.0) g_seekPreview = 0.0; if (g_seekPreview > 1.0) g_seekPreview = 1.0;
                     DrawInfoOverlay();
                 }
-            } else if (pt.x >= 574 && pt.x <= 582) {
+            } else if (pt.x >= volumeStart - 8 && pt.x <= volumeEnd + 8) {
                 g_draggingVolume = TRUE;
                 SetCapture(hwnd);
-                g_volume = 1.0 - (double)(pt.y - 50) / 86.0;
+                g_volume = (double)(pt.x - volumeStart) / (volumeEnd - volumeStart);
                 if (g_volume < 0.0) g_volume = 0.0; if (g_volume > 1.0) g_volume = 1.0;
                 g_muted = FALSE;
                 if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
@@ -1352,16 +1411,16 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
         return 0;
     }
     if (message == WM_MOUSEMOVE && (g_draggingSeek || g_draggingVolume)) {
-        int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        RECT rc; GetClientRect(hwnd, &rc);
+        int x = GET_X_LPARAM(lParam);
+        RECT rc;
+        int top, seekStart, seekEnd, volumeStart, volumeEnd;
+        GetControlGeometry(hwnd, &rc, &top, &seekStart, &seekEnd, &volumeStart, &volumeEnd);
         g_lastControlInput = GetTickCount64();
         if (g_draggingSeek && g_engine) {
-            double duration = IMFMediaEngine_GetDuration(g_engine);
-            double fraction = (double)(x - 74) / 460.0;
-            if (fraction < 0.0) fraction = 0.0; if (fraction > 1.0) fraction = 1.0;
-            if (duration > 0.0) IMFMediaEngine_SetCurrentTime(g_engine, duration * fraction);
+            g_seekPreview = (double)(x - seekStart) / (seekEnd - seekStart);
+            if (g_seekPreview < 0.0) g_seekPreview = 0.0; if (g_seekPreview > 1.0) g_seekPreview = 1.0;
         } else if (g_draggingVolume) {
-            g_volume = 1.0 - (double)(y - 50) / 86.0;
+            g_volume = (double)(x - volumeStart) / (volumeEnd - volumeStart);
             if (g_volume < 0.0) g_volume = 0.0; if (g_volume > 1.0) g_volume = 1.0;
             g_muted = FALSE;
             if (g_engine) IMFMediaEngine_SetVolume(g_engine, g_volume);
@@ -1370,6 +1429,11 @@ static LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
         return 0;
     }
     if (message == WM_LBUTTONUP && (g_draggingSeek || g_draggingVolume)) {
+        if (g_draggingSeek && g_engine) {
+            double duration = IMFMediaEngine_GetDuration(g_engine);
+            if (duration > 0.0) IMFMediaEngine_SetCurrentTime(g_engine, duration * g_seekPreview);
+        }
+        if (g_draggingVolume) SaveVolume();
         g_draggingSeek = g_draggingVolume = FALSE;
         ReleaseCapture();
         return 0;
@@ -1437,7 +1501,11 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         RECT videoRect;
         if (g_video && GetWindowRect(g_video, &videoRect)) {
             MapWindowPoints(NULL, hwnd, (POINT *)&videoRect, 2);
-            if (PtInRect(&videoRect, point)) ShowPlaybackControls(FALSE);
+            if (PtInRect(&videoRect, point)) {
+                ShowPlaybackControls(FALSE);
+                MapWindowPoints(hwnd, g_video, &point, 1);
+                SendMessageW(g_video, WM_LBUTTONDOWN, wParam, MAKELPARAM(point.x, point.y));
+            }
         }
         return 0;
     }
@@ -1699,7 +1767,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         g_dcompRefreshScheduled = FALSE;
         if (g_infoVisual) {
             RECT rc; GetClientRect(g_video, &rc);
-            DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
+            DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 132) : 28.0f);
         }
         if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
         return 0;
@@ -1750,6 +1818,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
     g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
     g_headlessSmokeAssociation = commandLine && wcsstr(commandLine, L"--smoke-association") != NULL;
+    LoadSavedVolume();
     ParseLaunchVideoPath(commandLine, g_associatedFile, _countof(g_associatedFile));
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) return 1;
