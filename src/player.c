@@ -185,6 +185,7 @@ typedef struct NotifyObject {
 static HWND g_main, g_video, g_playlistPanel, g_list, g_status, g_infoPanel;
 static BOOL g_controlsVisible = FALSE, g_draggingSeek = FALSE;
 static BOOL g_draggingVolume = FALSE, g_overlayVisualVisible = FALSE;
+static BOOL g_controlVisualVisible = FALSE;
 static BOOL g_controlsFromKeyboard = FALSE;
 static double g_seekPreview = 0.0;
 static ULONGLONG g_lastControlInput = 0;
@@ -199,7 +200,7 @@ static ID3D11Device *g_d3dDevice;
 static ID3D11DeviceContext *g_d3dContext;
 static DCompUnknown *g_dcompDevice, *g_dcompTarget, *g_dcompRoot, *g_mediaVisual;
 static IUnknown *g_dcompSurface;
-static DCompUnknown *g_infoVisual, *g_infoSurface;
+static DCompUnknown *g_infoVisual, *g_infoSurface, *g_controlVisual, *g_controlSurface;
 static BOOL g_dcompReady, g_windowlessEnabled, g_visualPlaybackReady, g_playWhenVisualReady;
 static BOOL g_holdOldSurfaceUntilFirstFrame;
 static BOOL g_heldSourceStarted;
@@ -229,6 +230,8 @@ static double g_volume = 0.0;
 static UINT g_videoRotation = 0;
 static HRESULT DrawInfoOverlay(void);
 static HRESULT SetInfoOverlayVisible(BOOL visible);
+static HRESULT DrawPlaybackControls(void);
+static HRESULT SetControlOverlayVisible(BOOL visible);
 
 static void LoadSavedVolume(void) {
     HKEY key;
@@ -254,23 +257,23 @@ static void GetControlGeometry(HWND hwnd, RECT *client, int *top, int *seekStart
         int *seekEnd, int *volumeStart, int *volumeEnd) {
     int panelWidth;
     GetClientRect(hwnd, client);
-    panelWidth = min(CONTROL_SURFACE_WIDTH, max(480, client->right - 48));
+    panelWidth = min(CONTROL_SURFACE_WIDTH, max(480, client->right));
     *top = max(0, client->bottom - 132);
-    *seekStart = 24 + 28;
-    *volumeStart = 24 + panelWidth - 148;
-    *volumeEnd = 24 + panelWidth - 24;
+    *seekStart = 28;
+    *volumeStart = panelWidth - 148;
+    *volumeEnd = panelWidth - 24;
     *seekEnd = *volumeStart - 28;
 }
 
 static void ShowPlaybackControls(BOOL fromKeyboard) {
     RECT rc;
-    if (!g_video || !g_dcompReady || !g_infoVisual || !GetClientRect(g_video, &rc)) return;
+    if (!g_video || !g_dcompReady || !g_controlVisual || !GetClientRect(g_video, &rc)) return;
     g_controlsVisible = TRUE;
     g_controlsFromKeyboard = fromKeyboard;
     g_lastControlInput = GetTickCount64();
-    DCompSetOffset(g_infoVisual, 24.0f, (float)max(0, rc.bottom - 132));
-    DrawInfoOverlay();
-    SetInfoOverlayVisible(TRUE);
+    DCompSetOffset(g_controlVisual, 0.0f, (float)max(0, rc.bottom - 132));
+    DrawPlaybackControls();
+    SetControlOverlayVisible(TRUE);
     SetTimer(g_main, TIMER_CONTROLS, 250, NULL);
 }
 
@@ -280,8 +283,7 @@ static void UpdatePlaybackControls(void) {
     if (!g_draggingSeek && !g_draggingVolume && GetTickCount64() - g_lastControlInput >= 5000) {
         g_controlsVisible = FALSE;
         KillTimer(g_main, TIMER_CONTROLS);
-        DrawInfoOverlay();
-        SetInfoOverlayVisible(g_infoVisible);
+        SetControlOverlayVisible(FALSE);
         return;
     }
     if (!g_engine || g_draggingSeek || g_draggingVolume) return;
@@ -289,7 +291,7 @@ static void UpdatePlaybackControls(void) {
     current = IMFMediaEngine_GetCurrentTime(g_engine);
     if (duration > 0.0 && current >= 0.0) {
     }
-    DrawInfoOverlay();
+    DrawPlaybackControls();
 }
 
 static void RequestDCompVideoSurfaceUpdate(BOOL metadataPending);
@@ -512,10 +514,9 @@ static void ToggleMediaInfo(void) {
     if (g_infoVisible) UpdateMediaInfo();
     if (g_dcompReady && g_infoVisual) {
         HRESULT hr;
-        RECT rc; GetClientRect(g_video, &rc);
-        DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 132) : 28.0f);
+        DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
         hr = DrawInfoOverlay();
-        if (SUCCEEDED(hr)) hr = SetInfoOverlayVisible(g_infoVisible || g_controlsVisible);
+        if (SUCCEEDED(hr)) hr = SetInfoOverlayVisible(g_infoVisible);
         if (FAILED(hr)) SetStatus(L"无法切换媒体信息图层");
     } else if (g_infoPanel) {
         ShowWindow(g_infoPanel, g_infoVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -867,10 +868,14 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
         if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_dcompRoot);
         if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_mediaVisual);
         if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_infoVisual);
-        if (SUCCEEDED(hr)) hr = DCompCreateSurface(g_dcompDevice, CONTROL_SURFACE_WIDTH, 132,
+        if (SUCCEEDED(hr)) hr = DCompCreateVisual(g_dcompDevice, &g_controlVisual);
+        if (SUCCEEDED(hr)) hr = DCompCreateSurface(g_dcompDevice, 580, 132,
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &g_infoSurface);
         if (SUCCEEDED(hr)) hr = DCompSetContent(g_infoVisual, (IUnknown *)g_infoSurface);
         if (SUCCEEDED(hr)) hr = DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
+        if (SUCCEEDED(hr)) hr = DCompCreateSurface(g_dcompDevice, CONTROL_SURFACE_WIDTH, 132,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &g_controlSurface);
+        if (SUCCEEDED(hr)) hr = DCompSetContent(g_controlVisual, (IUnknown *)g_controlSurface);
         if (SUCCEEDED(hr)) hr = DCompAddVisual(g_dcompRoot, g_mediaVisual);
         if (SUCCEEDED(hr)) hr = DrawInfoOverlay();
         if (SUCCEEDED(hr)) hr = DCompSetRoot(g_dcompTarget, g_dcompRoot);
@@ -880,6 +885,8 @@ static HRESULT CreateMediaEngine(HWND playbackHwnd) {
             if (g_dcompTarget) DCompSetRoot(g_dcompTarget, NULL);
             DCompRelease(g_infoSurface); g_infoSurface = NULL;
             DCompRelease(g_infoVisual); g_infoVisual = NULL;
+            DCompRelease(g_controlSurface); g_controlSurface = NULL;
+            DCompRelease(g_controlVisual); g_controlVisual = NULL;
             DCompRelease(g_mediaVisual); g_mediaVisual = NULL;
             DCompRelease(g_dcompRoot); g_dcompRoot = NULL;
             DCompRelease(g_dcompTarget); g_dcompTarget = NULL;
@@ -1005,7 +1012,7 @@ static HRESULT DetachDCompVideoSurface(void) {
 static HRESULT DrawInfoOverlay(void) {
     IDXGISurface *surface = NULL;
     ID2D1RenderTarget *target = NULL;
-    ID2D1SolidColorBrush *shadowBrush = NULL, *textBrush = NULL, *trackBrush = NULL, *fillBrush = NULL;
+    ID2D1SolidColorBrush *shadowBrush = NULL, *textBrush = NULL;
     void *textFormat = NULL;
     POINT offset;
     D2D1_RENDER_TARGET_PROPERTIES props = { 0 };
@@ -1013,18 +1020,12 @@ static HRESULT DrawInfoOverlay(void) {
     D2D1_COLOR_F clearColor = { 0.0f, 0.0f, 0.0f, 0.0f };
     D2D1_COLOR_F shadowColor = { 0.0f, 0.0f, 0.0f, 0.78f };
     D2D1_COLOR_F textColor = { 1.0f, 1.0f, 1.0f, 1.0f };
-    D2D1_COLOR_F trackColor = { 0.30f, 0.30f, 0.30f, 0.90f };
-    D2D1_COLOR_F fillColor = { 0.10f, 0.55f, 0.95f, 1.0f };
     D2D1_RECT_F shadowRect = { 15.5f, 13.5f, 567.5f, 125.5f };
     D2D1_RECT_F textRect = { 14.0f, 12.0f, 566.0f, 124.0f };
     D2D1_FACTORY_OPTIONS factoryOptions = { 0 };
     HRESULT hr, endHr = S_OK;
     BOOL drawingStarted = FALSE;
-    RECT videoRect;
-    float panelWidth = 580.0f;
     if (!g_infoSurface || !g_dcompDevice) return E_UNEXPECTED;
-    if (g_video && GetClientRect(g_video, &videoRect))
-        panelWidth = (float)min(CONTROL_SURFACE_WIDTH, max(480, videoRect.right - 48));
     hr = DCompSurfaceBeginDraw(g_infoSurface, &IID_IDXGISurfaceLocal, (void **)&surface, &offset);
     if (SUCCEEDED(hr)) drawingStarted = TRUE;
     if (SUCCEEDED(hr) && !g_d2dFactory)
@@ -1043,8 +1044,6 @@ static HRESULT DrawInfoOverlay(void) {
         (DCompUnknown *)target, &shadowColor, &shadowBrush);
     if (SUCCEEDED(hr)) hr = D2DCreateBrush(
         (DCompUnknown *)target, &textColor, &textBrush);
-    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &trackColor, &trackBrush);
-    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &fillColor, &fillBrush);
     if (SUCCEEDED(hr)) hr = DWriteCreateTextFormat(g_writeFactory, L"Segoe UI", &textFormat);
     if (SUCCEEDED(hr)) hr = DWriteSetWordWrapping(textFormat, 0);
     if (SUCCEEDED(hr)) {
@@ -1059,53 +1058,111 @@ static HRESULT DrawInfoOverlay(void) {
             D2DDrawText((DCompUnknown *)target, g_infoText, (UINT32)wcslen(g_infoText),
                 textFormat, &textRect, (ID2D1Brush *)textBrush);
         }
-        if (g_controlsVisible) {
-            double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
-            double current = g_engine ? IMFMediaEngine_GetCurrentTime(g_engine) : 0.0;
-            float progress = duration > 0.0 ? (float)((g_draggingSeek ? g_seekPreview : current / duration)) : 0.0f;
-            float seekStart = 28.0f, volumeStart = panelWidth - 148.0f, volumeEnd = panelWidth - 24.0f;
-            float seekEnd = volumeStart - 28.0f, seekKnobX, volumeKnobX;
-            D2D1_RECT_F panel = { 0.0f, 0.0f, panelWidth, 132.0f };
-            D2D1_RECT_F track = { seekStart, 78.0f, seekEnd, 86.0f };
-            D2D1_RECT_F fill;
-            D2D1_RECT_F volumeTrack = { volumeStart, 78.0f, volumeEnd, 86.0f };
-            D2D1_RECT_F volumeFill;
-            D2D1_ELLIPSE seekKnob, volumeKnob;
-            WCHAR timeText[48];
-            if (progress < 0.0f) progress = 0.0f;
-            if (progress > 1.0f) progress = 1.0f;
-            seekKnobX = seekStart + (seekEnd - seekStart) * progress;
-            volumeKnobX = volumeStart + (volumeEnd - volumeStart) * (float)g_volume;
-            fill = (D2D1_RECT_F){ seekStart, 78.0f, seekKnobX, 86.0f };
-            volumeFill = (D2D1_RECT_F){ volumeStart, 78.0f, volumeKnobX, 86.0f };
-            seekKnob = (D2D1_ELLIPSE){ { seekKnobX, 82.0f }, 9.0f, 9.0f };
-            volumeKnob = (D2D1_ELLIPSE){ { volumeKnobX, 82.0f }, 9.0f, 9.0f };
-            textRect.right = panelWidth - 14.0f;
-            D2DFillRect((DCompUnknown *)target, &panel, (ID2D1Brush *)shadowBrush);
-            D2DFillRect((DCompUnknown *)target, &track, (ID2D1Brush *)trackBrush);
-            D2DFillRect((DCompUnknown *)target, &fill, (ID2D1Brush *)fillBrush);
-            D2DFillRect((DCompUnknown *)target, &volumeTrack, (ID2D1Brush *)trackBrush);
-            D2DFillRect((DCompUnknown *)target, &volumeFill, (ID2D1Brush *)fillBrush);
-            D2DFillEllipse((DCompUnknown *)target, &seekKnob, (ID2D1Brush *)textBrush);
-            D2DFillEllipse((DCompUnknown *)target, &volumeKnob, (ID2D1Brush *)textBrush);
-            _snwprintf_s(timeText, _countof(timeText), _TRUNCATE, L"%02u:%02u / %02u:%02u    音量 %.0f%%    [%s]",
-                (unsigned)(current / 60), (unsigned)current % 60,
-                (unsigned)(duration / 60), (unsigned)duration % 60, g_volume * 100.0,
-                g_controlsFromKeyboard ? L"Tab" : L"鼠标");
-            D2DDrawText((DCompUnknown *)target, timeText, (UINT32)wcslen(timeText), textFormat,
-                &textRect, (ID2D1Brush *)textBrush);
-        }
         hr = D2DEndDraw((DCompUnknown *)target);
     }
     if (textFormat) DCompRelease((DCompUnknown *)textFormat);
     if (textBrush) DCompRelease((DCompUnknown *)textBrush);
-    if (trackBrush) DCompRelease((DCompUnknown *)trackBrush);
-    if (fillBrush) DCompRelease((DCompUnknown *)fillBrush);
     if (shadowBrush) DCompRelease((DCompUnknown *)shadowBrush);
     if (target) DCompRelease((DCompUnknown *)target);
     if (surface) IDXGISurface_Release(surface);
     if (drawingStarted) {
         endHr = DCompSurfaceEndDraw(g_infoSurface);
+        if (SUCCEEDED(hr)) hr = endHr;
+    }
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+    return hr;
+}
+
+static HRESULT DrawPlaybackControls(void) {
+    IDXGISurface *surface = NULL;
+    ID2D1RenderTarget *target = NULL;
+    ID2D1SolidColorBrush *panelBrush = NULL, *textBrush = NULL, *trackBrush = NULL, *fillBrush = NULL;
+    void *textFormat = NULL;
+    POINT offset;
+    RECT videoRect;
+    FLOAT panelWidth = 640.0f;
+    D2D1_RENDER_TARGET_PROPERTIES props = { 0 };
+    D2D1_MATRIX_3X2_F transform = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    D2D1_COLOR_F clearColor = { 0.0f, 0.0f, 0.0f, 0.0f };
+    D2D1_COLOR_F panelColor = { 0.0f, 0.0f, 0.0f, 0.76f };
+    D2D1_COLOR_F textColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+    D2D1_COLOR_F trackColor = { 0.30f, 0.30f, 0.30f, 0.92f };
+    D2D1_COLOR_F fillColor = { 0.10f, 0.55f, 0.95f, 1.0f };
+    D2D1_RECT_F panel, track, fill, volumeTrack, volumeFill, textRect;
+    D2D1_ELLIPSE seekKnob, volumeKnob;
+    D2D1_FACTORY_OPTIONS factoryOptions = { 0 };
+    HRESULT hr, endHr = S_OK;
+    BOOL drawingStarted = FALSE;
+    double duration = g_engine ? IMFMediaEngine_GetDuration(g_engine) : 0.0;
+    double current = g_engine ? IMFMediaEngine_GetCurrentTime(g_engine) : 0.0;
+    float progress = duration > 0.0 ? (float)(g_draggingSeek ? g_seekPreview : current / duration) : 0.0f;
+    float seekStart = 28.0f, volumeStart, volumeEnd, seekEnd, seekKnobX, volumeKnobX;
+    WCHAR timeText[96];
+    if (!g_controlSurface || !g_dcompDevice) return E_UNEXPECTED;
+    if (g_video && GetClientRect(g_video, &videoRect))
+        panelWidth = (FLOAT)min(CONTROL_SURFACE_WIDTH, max(480, videoRect.right));
+    volumeStart = panelWidth - 148.0f;
+    volumeEnd = panelWidth - 24.0f;
+    seekEnd = volumeStart - 28.0f;
+    if (progress < 0.0f) progress = 0.0f;
+    if (progress > 1.0f) progress = 1.0f;
+    seekKnobX = seekStart + (seekEnd - seekStart) * progress;
+    volumeKnobX = volumeStart + (volumeEnd - volumeStart) * (FLOAT)g_volume;
+    panel = (D2D1_RECT_F){ 0.0f, 0.0f, panelWidth, 132.0f };
+    track = (D2D1_RECT_F){ seekStart, 78.0f, seekEnd, 86.0f };
+    fill = (D2D1_RECT_F){ seekStart, 78.0f, seekKnobX, 86.0f };
+    volumeTrack = (D2D1_RECT_F){ volumeStart, 78.0f, volumeEnd, 86.0f };
+    volumeFill = (D2D1_RECT_F){ volumeStart, 78.0f, volumeKnobX, 86.0f };
+    seekKnob = (D2D1_ELLIPSE){ { seekKnobX, 82.0f }, 9.0f, 9.0f };
+    volumeKnob = (D2D1_ELLIPSE){ { volumeKnobX, 82.0f }, 9.0f, 9.0f };
+    textRect = (D2D1_RECT_F){ 18.0f, 12.0f, panelWidth - 18.0f, 64.0f };
+    _snwprintf_s(timeText, _countof(timeText), _TRUNCATE,
+        L"%02u:%02u / %02u:%02u       音量 %.0f%%",
+        (unsigned)(current / 60), (unsigned)current % 60,
+        (unsigned)(duration / 60), (unsigned)duration % 60, g_volume * 100.0);
+    hr = DCompSurfaceBeginDraw(g_controlSurface, &IID_IDXGISurfaceLocal, (void **)&surface, &offset);
+    if (SUCCEEDED(hr)) drawingStarted = TRUE;
+    if (SUCCEEDED(hr) && !g_d2dFactory)
+        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            &IID_ID2D1Factory, &factoryOptions, (void **)&g_d2dFactory);
+    if (SUCCEEDED(hr) && !g_writeFactory)
+        hr = DWriteCreateFactory(0, &IID_IDWriteFactoryLocal, &g_writeFactory);
+    props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+    props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    props.dpiX = 96.0f; props.dpiY = 96.0f;
+    if (SUCCEEDED(hr)) hr = D2DCreateSurfaceTarget((DCompUnknown *)g_d2dFactory, surface, &props, &target);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &panelColor, &panelBrush);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &textColor, &textBrush);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &trackColor, &trackBrush);
+    if (SUCCEEDED(hr)) hr = D2DCreateBrush((DCompUnknown *)target, &fillColor, &fillBrush);
+    if (SUCCEEDED(hr)) hr = DWriteCreateTextFormat(g_writeFactory, L"Segoe UI", &textFormat);
+    if (SUCCEEDED(hr)) hr = DWriteSetWordWrapping(textFormat, 0);
+    if (SUCCEEDED(hr)) {
+        transform.dx = (FLOAT)offset.x; transform.dy = (FLOAT)offset.y;
+        D2DSetTransform((DCompUnknown *)target, &transform);
+        D2DBeginDraw((DCompUnknown *)target);
+        D2DClear((DCompUnknown *)target, &clearColor);
+        D2DFillRect((DCompUnknown *)target, &panel, (ID2D1Brush *)panelBrush);
+        D2DFillRect((DCompUnknown *)target, &track, (ID2D1Brush *)trackBrush);
+        D2DFillRect((DCompUnknown *)target, &fill, (ID2D1Brush *)fillBrush);
+        D2DFillRect((DCompUnknown *)target, &volumeTrack, (ID2D1Brush *)trackBrush);
+        D2DFillRect((DCompUnknown *)target, &volumeFill, (ID2D1Brush *)fillBrush);
+        D2DFillEllipse((DCompUnknown *)target, &seekKnob, (ID2D1Brush *)textBrush);
+        D2DFillEllipse((DCompUnknown *)target, &volumeKnob, (ID2D1Brush *)textBrush);
+        D2DDrawText((DCompUnknown *)target, timeText, (UINT32)wcslen(timeText), textFormat,
+            &textRect, (ID2D1Brush *)textBrush);
+        hr = D2DEndDraw((DCompUnknown *)target);
+    }
+    if (textFormat) DCompRelease((DCompUnknown *)textFormat);
+    if (fillBrush) DCompRelease((DCompUnknown *)fillBrush);
+    if (trackBrush) DCompRelease((DCompUnknown *)trackBrush);
+    if (textBrush) DCompRelease((DCompUnknown *)textBrush);
+    if (panelBrush) DCompRelease((DCompUnknown *)panelBrush);
+    if (target) DCompRelease((DCompUnknown *)target);
+    if (surface) IDXGISurface_Release(surface);
+    if (drawingStarted) {
+        endHr = DCompSurfaceEndDraw(g_controlSurface);
         if (SUCCEEDED(hr)) hr = endHr;
     }
     if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
@@ -1121,6 +1178,20 @@ static HRESULT SetInfoOverlayVisible(BOOL visible) {
     } else if (!visible && g_overlayVisualVisible) {
         hr = DCompRemoveVisual(g_dcompRoot, g_infoVisual);
         if (SUCCEEDED(hr)) g_overlayVisualVisible = FALSE;
+    }
+    if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
+    return hr;
+}
+
+static HRESULT SetControlOverlayVisible(BOOL visible) {
+    HRESULT hr = S_OK;
+    if (!g_dcompReady || !g_dcompRoot || !g_controlVisual) return E_UNEXPECTED;
+    if (visible && !g_controlVisualVisible) {
+        hr = DCompAddVisualAbove(g_dcompRoot, g_controlVisual, g_mediaVisual);
+        if (SUCCEEDED(hr)) g_controlVisualVisible = TRUE;
+    } else if (!visible && g_controlVisualVisible) {
+        hr = DCompRemoveVisual(g_dcompRoot, g_controlVisual);
+        if (SUCCEEDED(hr)) g_controlVisualVisible = FALSE;
     }
     if (SUCCEEDED(hr)) hr = DCompCommit(g_dcompDevice);
     return hr;
@@ -1765,9 +1836,11 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_APP_DCOMP_REFRESH:
         g_dcompRefreshScheduled = FALSE;
-        if (g_infoVisual) {
+        if (g_infoVisual) DCompSetOffset(g_infoVisual, 24.0f, 28.0f);
+        if (g_controlVisual && g_controlsVisible) {
             RECT rc; GetClientRect(g_video, &rc);
-            DCompSetOffset(g_infoVisual, 24.0f, g_controlsVisible ? (float)max(0, rc.bottom - 132) : 28.0f);
+            DCompSetOffset(g_controlVisual, 0.0f, (float)max(0, rc.bottom - 132));
+            DrawPlaybackControls();
         }
         if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
         return 0;
@@ -1788,6 +1861,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (g_dcompSurface) { IUnknown_Release(g_dcompSurface); g_dcompSurface = NULL; }
         DCompRelease(g_infoSurface);
         DCompRelease(g_infoVisual);
+        DCompRelease(g_controlSurface);
+        DCompRelease(g_controlVisual);
         DCompRelease(g_mediaVisual);
         DCompRelease(g_dcompRoot);
         DCompRelease(g_dcompTarget);
@@ -1818,7 +1893,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
     g_headlessSmokeTest = commandLine && wcsstr(commandLine, L"--smoke-test") != NULL;
     g_headlessSmokeSelect = commandLine && wcsstr(commandLine, L"--smoke-select") != NULL;
     g_headlessSmokeAssociation = commandLine && wcsstr(commandLine, L"--smoke-association") != NULL;
-    LoadSavedVolume();
+    if (!g_headlessSmokeTest) LoadSavedVolume();
     ParseLaunchVideoPath(commandLine, g_associatedFile, _countof(g_associatedFile));
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) return 1;
