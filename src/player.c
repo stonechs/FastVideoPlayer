@@ -209,6 +209,7 @@ static WCHAR g_playlistDir[MAX_PATH];
 static UINT g_fileCount, g_current = (UINT)-1;
 static UINT g_previewSeconds = 0;
 static BOOL g_fullscreen = FALSE, g_muted = FALSE, g_randomMode = FALSE;
+static BOOL g_playbackAwake = FALSE;
 static BOOL g_fullscreenTransition = FALSE;
 static BOOL g_dcompRefreshScheduled = FALSE;
 static BOOL g_mediaMetadataAvailable = FALSE;
@@ -230,6 +231,28 @@ static double g_volume = 0.0;
 static UINT g_videoRotation = 0;
 static HRESULT DrawInfoOverlay(void);
 static HRESULT SetInfoOverlayVisible(BOOL visible);
+static void ArmPreviewTimer(void);
+static void SetStatus(const WCHAR *message);
+
+static void SetPlaybackAwake(BOOL awake) {
+    if (g_playbackAwake == awake) return;
+    if (SetThreadExecutionState(ES_CONTINUOUS | (awake ? ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED : 0)))
+        g_playbackAwake = awake;
+}
+
+static void TogglePlayback(void) {
+    if (!g_engine || g_current == (UINT)-1 || !g_mediaMetadataAvailable) return;
+    if (IMFMediaEngine_IsPaused(g_engine)) {
+        if (SUCCEEDED(IMFMediaEngine_Play(g_engine))) {
+            ArmPreviewTimer();
+            SetStatus(L"继续播放");
+        }
+    } else if (SUCCEEDED(IMFMediaEngine_Pause(g_engine))) {
+        KillTimer(g_main, TIMER_PREVIEW);
+        SetPlaybackAwake(FALSE);
+        SetStatus(L"已暂停");
+    }
+}
 static HRESULT DrawPlaybackControls(void);
 static HRESULT SetControlOverlayVisible(BOOL visible);
 
@@ -1202,6 +1225,7 @@ static void PlayAt(UINT index) {
     DWORD uriChars = (DWORD)_countof(uri);
     HRESULT hr;
     if (!g_engine || index >= g_fileCount) return;
+    SetPlaybackAwake(FALSE);
     KillTimer(g_main, TIMER_PREVIEW);
     g_playWhenVisualReady = FALSE;
     g_visualPlaybackReady = FALSE;
@@ -1728,6 +1752,9 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     case WM_APP_MEDIA_EVENT:
+        if (wParam == MF_MEDIA_ENGINE_EVENT_PLAYING) SetPlaybackAwake(TRUE);
+        else if (wParam == MF_MEDIA_ENGINE_EVENT_PAUSE || wParam == MF_MEDIA_ENGINE_EVENT_WAITING || wParam == MF_MEDIA_ENGINE_EVENT_ENDED ||
+                 wParam == MF_MEDIA_ENGINE_EVENT_ERROR) SetPlaybackAwake(FALSE);
         if (wParam == MF_MEDIA_ENGINE_EVENT_ENDED) {
             if (g_headlessSmokeTest) return 0;
             KillTimer(hwnd, TIMER_PREVIEW);
@@ -1845,6 +1872,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (g_dcompReady && g_mediaMetadataAvailable) RequestDCompVideoSurfaceUpdate(FALSE);
         return 0;
     case WM_DESTROY:
+        SetPlaybackAwake(FALSE);
         KillTimer(hwnd, TIMER_CONTROLS);
         KillTimer(hwnd, TIMER_PREVIEW);
         KillTimer(hwnd, TIMER_SMOKE);
@@ -2005,7 +2033,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
                 } else ToggleRandomMode();
                 continue;
             case VK_TAB: ShowPlaybackControls(TRUE); ToggleMediaInfo(); continue;
-            case VK_SPACE: NextVideo(); continue;
+            case VK_SPACE:
+                if ((msg.lParam & 0x40000000L) == 0) TogglePlayback();
+                continue;
             case '0': case VK_NUMPAD0: SetPreviewMode(0); continue;
             case '1': case VK_NUMPAD1: SetPreviewMode(10); continue;
             case '2': case VK_NUMPAD2: SetPreviewMode(20); continue;
